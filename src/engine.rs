@@ -1,16 +1,20 @@
 //! Finds out what is installed, what is newer, and installs it.
+use crate::carry::{self, Kept};
 use crate::catalog::{Group, Item, Own, Source, builtin, newer};
-use crate::store::{self, Record, Records};
-use crate::win::{self, Installed, Res, STOPPED, err};
-use std::collections::{BTreeMap, HashMap};
+use crate::store::{self, Record, Records, Set};
+use crate::win::{self, Installed, Res, STOPPED, Said, err};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ME: &str = "hellrunner/hlrn_center";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Job {
     Waiting,
     /// Share of the file, when its size is known.
@@ -43,7 +47,10 @@ pub struct Status {
     pub exe: Option<PathBuf>,
     /// Put here by this program, so it may remove it too.
     pub mine: bool,
+    /// There is something newer and the user wants it.
     pub update: bool,
+    /// The user has asked to leave this version alone.
+    pub held: bool,
 }
 
 /// What Windows, winget and the sites have said.
@@ -55,6 +62,26 @@ pub struct Facts {
     /// `Item::key` to the latest version.
     pub latest: HashMap<String, String>,
     pub records: Records,
+    pub held: BTreeSet<String>,
+    /// `Item::key` to what its author says about the latest version.
+    pub notes: HashMap<String, String>,
+}
+
+/// One answer of a winget search.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub name: String,
+    pub id: String,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Search {
+    #[default]
+    None,
+    Busy,
+    Ready(Vec<Found>),
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -70,6 +97,13 @@ pub struct State {
     /// A newer version of this very program.
     pub me: Option<String>,
     pub trouble: Option<String>,
+    /// Good news to show once.
+    pub news: Option<String>,
+    pub search: Search,
+    /// Settings out of a saved list that are not back in their places yet.
+    pub pending: Vec<Kept>,
+    /// A list from the internet.
+    pub incoming: Option<Res<Set>>,
 }
 
 impl State {
@@ -145,15 +179,33 @@ fn judge(i: &Item, f: &Facts) -> Status {
         _ => {}
     }
     let strict = matches!(i.source, Source::App { .. } | Source::Repo(_));
-    s.update = s.installed.as_deref().zip(s.latest.as_deref()).is_some_and(|(old, new)| newer(new, old, strict));
+    s.held = f.held.contains(&i.key);
+    s.update = !s.held && s.installed.as_deref().zip(s.latest.as_deref()).is_some_and(|(old, new)| newer(new, old, strict));
     s
 }
 
 // ---- winget
 
+/// One call at a time: two of them get in each other's way and fail with an internal error.
 fn winget(args: &[&str]) -> Res<(u32, String)> {
+    const INTERNAL: u32 = 0x8A15_0001;
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let near = win::env_dir("LOCALAPPDATA")?.join(r"Microsoft\WindowsApps\winget.exe");
-    win::run(&near, args, &[]).or_else(|_| win::run(Path::new("winget.exe"), args, &[]))
+    let call = || win::run(&near, args, &[]).or_else(|_| win::run(Path::new("winget.exe"), args, &[]));
+    match call() {
+        // Another program may be using winget too. An installation is never repeated by itself.
+        Ok((INTERNAL, _)) if args[0] != "install" => {
+            std::thread::sleep(Duration::from_secs(1));
+            call()
+        }
+        r => r,
+    }
+}
+
+/// Only in checks: the helper runs without administrator rights.
+fn plain_helper() -> bool {
+    std::env::var_os("HLRN_PLAIN_HELPER").is_some()
 }
 
 /// Lines of a winget table that hold one of `ids`: the id and the words after it.
@@ -181,6 +233,29 @@ fn listed(text: &str, ids: &[String]) -> HashMap<String, (String, Option<String>
         found.insert(id, (now, if rest.len() == 2 { Some(rest[1].to_string()) } else { None }));
     }
     found
+}
+
+/// The answers of `winget search`, cut by the places where the words of the header begin.
+fn found(text: &str) -> Vec<Found> {
+    let lines: Vec<Vec<char>> = text.lines().map(|l| widen(l.rsplit('\r').find(|p| !p.trim().is_empty()).unwrap_or(""))).collect();
+    let Some(n) = lines.iter().position(|l| l.len() > 10 && l.iter().all(|c| *c == '-')) else { return vec![] };
+    let Some(head) = n.checked_sub(1).map(|n| &lines[n]) else { return vec![] };
+    let starts: Vec<usize> = (0..head.len()).filter(|i| head[*i] != ' ' && (*i == 0 || head[i - 1] == ' ')).chain([usize::MAX]).collect();
+    if starts.len() < 4 {
+        return vec![];
+    }
+    let cell = |l: &[char], i: usize| -> String { l[starts[i].min(l.len())..starts[i + 1].min(l.len())].iter().filter(|c| **c != '\0').collect::<String>().trim().to_string() };
+    lines[n + 1..]
+        .iter()
+        .map(|l| Found { name: cell(l, 0), id: cell(l, 1), version: cell(l, 2) })
+        .filter(|f| !f.name.is_empty() && crate::catalog::parse(&f.id) == Ok(Source::Winget(f.id.clone())))
+        .collect()
+}
+
+/// Chinese and Japanese letters take two places in a console table.
+fn widen(l: &str) -> Vec<char> {
+    let wide = |c: char| matches!(c as u32, 0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x1F300..=0x1FAFF | 0x20000..=0x3FFFD);
+    l.chars().flat_map(|c| if wide(c) { vec![c, '\0'] } else { vec![c] }).collect()
 }
 
 /// The meaning of winget's exit codes, see `winget error <code>`.
@@ -228,6 +303,7 @@ fn fix_winget(shared: &Shared) -> Res<()> {
 
 // ---- GitHub and files
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Asset {
     name: String,
     url: String,
@@ -240,8 +316,10 @@ impl Asset {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Release {
     tag: String,
+    notes: String,
     assets: Vec<Asset>,
 }
 
@@ -261,13 +339,53 @@ fn pick_release(json: &str) -> Res<Release> {
     let assets = r["assets"].as_array().into_iter().flatten();
     Ok(Release {
         tag: text(&r["tag_name"]),
+        notes: plain(&text(&r["body"])),
         assets: assets.map(|a| Asset { name: text(&a["name"]), url: text(&a["browser_download_url"]), sha256: a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_string) }).collect(),
     })
 }
 
+/// Release notes without most of their markup.
+fn plain(md: &str) -> String {
+    let mut out: Vec<String> = vec![];
+    for l in md.lines() {
+        let l = l.trim_end().trim_start_matches('#').replace("**", "").replace('`', "");
+        let blank = l.trim().is_empty();
+        if l.trim_start().starts_with(['<', '!']) || blank && out.last().is_none_or(|p| p.is_empty()) {
+            continue;
+        }
+        out.push(if blank { String::new() } else { l.trim_start_matches(' ').to_string() });
+    }
+    let text = out.join("\n").trim().to_string();
+    if text.chars().count() > 1200 { text.chars().take(1200).chain("...".chars()).collect() } else { text }
+}
+
+/// GitHub answers 60 questions an hour without a sign-in, so its answers are kept.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Cache(HashMap<String, (u64, Release)>);
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(store::data_dir().map(|d| store::load(&d, "github.json")).unwrap_or_default()));
+
 fn release(repo: &str) -> Res<Release> {
-    let json = win::text(&format!("https://api.github.com/repos/{repo}/releases?per_page=10"));
-    pick_release(&json.map_err(|e| if e.starts_with("404") { "Репозиторий закрыт или удалён".into() } else { e })?)
+    const FRESH: u64 = 10 * 60;
+    const OLD: u64 = 3 * 24 * 3600;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let kept = |age: u64| CACHE.lock().unwrap_or_else(|e| e.into_inner()).0.get(repo).filter(|(at, _)| now.abs_diff(*at) < age).map(|(_, r)| r.clone());
+    if let Some(r) = kept(FRESH) {
+        return Ok(r);
+    }
+    match win::text(&format!("https://api.github.com/repos/{repo}/releases?per_page=5")) {
+        Ok(json) => {
+            let r = pick_release(&json)?;
+            let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            c.0.insert(repo.into(), (now, r.clone()));
+            if let Some(d) = store::data_dir() {
+                let _ = store::save(&d, "github.json", &*c);
+            }
+            Ok(r)
+        }
+        Err(e) if e.starts_with("404") => Err("Репозиторий закрыт или удалён".into()),
+        Err(e) => kept(OLD).ok_or(e),
+    }
 }
 
 /// The file of a release that suits 64-bit Windows best.
@@ -330,7 +448,9 @@ struct Temp(PathBuf);
 impl Temp {
     fn new() -> Res<Self> {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let d = std::env::temp_dir().join(format!("hlrn_center-{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
+        // Other programs of the user must not be able to swap a file that is about to run as administrator.
+        let root = if win::is_admin() { win::env_dir("SystemRoot")?.join("Temp") } else { std::env::temp_dir() };
+        let d = root.join(format!("hlrn_center-{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).map_err(err)?;
         Ok(Self(d))
@@ -421,15 +541,16 @@ fn yml(text: &str) -> Res<Yml> {
     if y.file.contains(['/', '\\', ':']) { Err("Непонятный ответ сайта".into()) } else { Ok(y) }
 }
 
-fn latest(i: &Item) -> Res<Option<String>> {
+/// The latest version and what is said about it.
+fn latest(i: &Item) -> Res<Option<(String, String)>> {
     Ok(match &i.source {
         Source::App { repo, exe, .. } => {
             let r = release(repo)?;
             r.asset(exe)?;
-            Some(r.tag)
+            Some((r.tag, r.notes))
         }
-        Source::Repo(repo) => Some(release(repo)?.tag),
-        Source::Yml { base, .. } => Some(yml(&win::text(&format!("{base}latest.yml"))?)?.version),
+        Source::Repo(repo) => Some(release(repo)?).map(|r| (r.tag, r.notes)),
+        Source::Yml { base, .. } => Some(yml(&win::text(&format!("{base}latest.yml"))?)?.version).map(|v| (v, String::new())),
         _ => None,
     })
 }
@@ -614,7 +735,10 @@ impl Engine {
                 let mut trouble: BTreeMap<String, Vec<String>> = BTreeMap::new();
                 for i in &items {
                     match latest(i) {
-                        Ok(Some(v)) => self.publish(|s| _ = s.facts.latest.insert(i.key.clone(), v)),
+                        Ok(Some((v, notes))) => self.publish(|s| {
+                            s.facts.latest.insert(i.key.clone(), v);
+                            s.facts.notes.insert(i.key.clone(), notes);
+                        }),
                         Ok(None) => {}
                         Err(e) => trouble.entry(e).or_default().push(i.name.clone()),
                     }
@@ -666,55 +790,187 @@ impl Engine {
 
     /// Installs one after another: Windows does not run two installers at once.
     pub fn work(&self, keys: Vec<String>, folder: PathBuf) {
-        let list: Vec<Item> = {
-            let mut s = self.shared.state();
-            if s.working || keys.is_empty() {
-                return;
-            }
-            s.working = true;
-            s.jobs = keys.iter().map(|k| (k.clone(), Job::Waiting)).collect();
-            s.items.iter().filter(|i| keys.contains(&i.key)).cloned().collect()
-        };
-        self.shared.stop.store(false, Relaxed);
+        if self.shared.state().working || keys.is_empty() {
+            return;
+        }
+        let list = self.queue(&keys);
         let me = self.clone();
         std::thread::spawn(move || {
-            for i in list {
-                if me.shared.stop.load(Relaxed) {
-                    me.publish(|s| _ = s.jobs.remove(&i.key));
-                    continue;
-                }
-                let mut last = -1;
-                let mut tell = |j: Job| {
-                    // The window does not need more than a hundred steps.
-                    let step = if let Job::Loading(p) = &j { p.map_or(0, |p| (p * 100.0) as i32) } else { 1000 };
-                    if step != last {
-                        last = step;
-                        me.shared.state().jobs.insert(i.key.clone(), j);
-                        (me.wake)();
-                    }
-                    !me.shared.stop.load(Relaxed)
-                };
-                // A crash inside must not leave the window waiting forever.
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install(&i, &folder, &mut tell))).unwrap_or(Err("Внутренняя ошибка программы".into()));
-                me.finish(&i, r);
-            }
+            me.work_now(list, &folder);
             me.publish(|s| s.working = false);
             me.check();
         });
     }
 
-    /// The same without a window. The answers come in the order of the list.
-    pub fn install_now(&self, keys: &[&str], folder: &Path) -> Vec<(String, Res<String>)> {
-        let (items, records) = (self.shared.state().items.clone(), self.dir.as_deref().map(|d| store::load(d, "installed.json")).unwrap_or_default());
-        self.shared.state().facts.records = records;
-        let unknown = keys.iter().filter(|k| items.iter().all(|i| i.key != **k)).map(|k| (k.to_string(), Err("нет такой программы".to_string())));
-        let mut all: Vec<_> = unknown.collect();
-        for i in items.iter().filter(|i| keys.contains(&i.key.as_str())) {
-            let r = install(i, folder, &mut |_| true);
-            all.push((i.key.clone(), r.as_ref().map(|r| r.0.clone()).map_err(Clone::clone)));
-            self.finish(i, r);
+    pub fn queue(&self, keys: &[String]) -> Vec<Item> {
+        self.shared.stop.store(false, Relaxed);
+        let mut s = self.shared.state();
+        s.working = true;
+        s.jobs = keys.iter().map(|k| (k.clone(), Job::Waiting)).collect();
+        s.items.iter().filter(|i| keys.contains(&i.key)).cloned().collect()
+    }
+
+    pub fn work_now(&self, list: Vec<Item>, folder: &Path) {
+        // First what needs rights: the question comes while the user is still here.
+        let (admin, rest): (Vec<Item>, Vec<Item>) = list.into_iter().partition(|i| i.admin && !win::is_admin());
+        if !admin.is_empty() {
+            self.with_rights(&admin.iter().map(|i| i.key.clone()).collect::<Vec<_>>(), None);
         }
-        all
+        for i in rest {
+            if self.shared.stop.load(Relaxed) {
+                self.publish(|s| _ = s.jobs.remove(&i.key));
+                continue;
+            }
+            let mut tell = steps(|j| {
+                self.shared.state().jobs.insert(i.key.clone(), j);
+                (self.wake)();
+                !self.shared.stop.load(Relaxed)
+            });
+            // A crash inside must not leave the window waiting forever.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install(&i, folder, &mut tell))).unwrap_or(Err("Внутренняя ошибка программы".into()));
+            self.finish(&i, r);
+        }
+    }
+
+    /// Does the part that needs administrator rights in a helper. Returns what it says about restored settings.
+    fn with_rights(&self, keys: &[String], restore: Option<&Path>) -> Vec<(String, Job)> {
+        let args = format!("{} {}", restore.map_or("-".into(), |p| format!("\"{}\"", p.display())), keys.join(" "));
+        let end = |why: &str| self.publish(|s| s.jobs.iter_mut().filter(|(k, j)| keys.contains(k) && j.busy()).for_each(|(_, j)| *j = Job::Failed(why.into())));
+        let mut helper = match win::Helper::start(&args, !plain_helper()) {
+            Ok(h) => h,
+            Err(e) => {
+                end(&e);
+                return restore.map(|_| (String::new(), Job::Failed(e))).into_iter().collect();
+            }
+        };
+        let mut restored = vec![];
+        loop {
+            match helper.next() {
+                Said::Line(l) => {
+                    let Ok((key, job)) = serde_json::from_str::<(String, Job)>(&l) else { continue };
+                    if keys.contains(&key) {
+                        self.publish(|s| _ = s.jobs.insert(key, job));
+                    } else {
+                        restored.push((key, job));
+                    }
+                }
+                Said::Nothing if self.shared.stop.load(Relaxed) => {
+                    self.publish(|s| s.jobs.retain(|k, j| !keys.contains(k) || *j != Job::Waiting));
+                    helper.hang_up();
+                    self.publish(|s| s.jobs.retain(|k, j| !keys.contains(k) || !j.busy()));
+                    return restored;
+                }
+                Said::Nothing => std::thread::sleep(Duration::from_millis(100)),
+                Said::End => break,
+            }
+        }
+        end("Установка прервалась");
+        restored
+    }
+
+    /// Looks for programs in winget, in the background.
+    pub fn search(&self, what: &str) {
+        let what = what.trim().trim_start_matches('-').to_string();
+        if what.is_empty() || std::mem::replace(&mut self.shared.state().search, Search::Busy) == Search::Busy {
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let r = winget(&["search", "--query", &what, "--source", "winget", "--count", "30", "--accept-source-agreements", "--disable-interactivity"]);
+            me.publish(|s| {
+                s.search = match r {
+                    Err(_) => Search::Failed("winget не запускается".into()),
+                    Ok((0 | 0x8A15_0014, t)) => Search::Ready(found(&t)),
+                    Ok((c, _)) => Search::Failed(winget_result(c).err().unwrap_or("winget не ответил".into())),
+                }
+            });
+        });
+    }
+
+    /// Gets a list of programs by a link. Settings are taken only from the user's own file.
+    pub fn fetch_set(&self, url: String) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let r = win::text(&set_url(&url)).and_then(|t| store::parse_set(t.as_bytes())).map(|s| Set { settings: vec![], ..s });
+            me.publish(|s| s.incoming = Some(r));
+        });
+    }
+
+    pub fn set_pending(&self, list: Vec<Kept>) {
+        if let Some(d) = &self.dir {
+            let _ = store::save(d, "restore.json", &list);
+        }
+        self.publish(|s| s.pending = list);
+    }
+
+    /// Puts saved settings back, in the background. Programs that are not installed yet wait for their turn.
+    pub fn restore(&self) {
+        let Some(dir) = self.dir.clone() else { return };
+        {
+            let mut s = self.shared.state();
+            if s.working {
+                return;
+            }
+            s.working = true;
+            (s.trouble, s.news) = (None, None);
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let r = me.restore_now(&dir);
+            me.publish(|s| {
+                s.working = false;
+                match r {
+                    Ok(t) => s.news = Some(t),
+                    Err(t) => s.trouble = Some(t),
+                }
+            });
+        });
+    }
+
+    pub fn restore_now(&self, dir: &Path) -> Res<String> {
+        self.shared.stop.store(false, Relaxed);
+        let (now, later): (Vec<Kept>, Vec<Kept>) = {
+            let s = self.shared.state();
+            s.pending.iter().cloned().partition(|k| s.status.get(&k.key).is_some_and(|x| x.installed.is_some()))
+        };
+        let names = |l: &[Kept]| l.iter().filter_map(|k| carry::place(&k.key)).map(|p| p.name).collect::<Vec<_>>().join(", ");
+        if now.is_empty() {
+            return Err(format!("Сначала установи: {}", names(&later)));
+        }
+        let open = carry::running(&now);
+        if !open.is_empty() && !plain_helper() {
+            return Err(format!("Закрой и повтори: {}. Смотри и в трее", open.join(", ")));
+        }
+        let old = dir.join("backup").join(win::stamp());
+        for k in &now {
+            carry::backup(k, &old)?;
+        }
+        let (admin, plain): (Vec<Kept>, Vec<Kept>) = now.into_iter().partition(|k| carry::place(&k.key).is_some_and(|p| p.admin) && !win::is_admin());
+        let mut bad: Vec<(Kept, String)> = plain.iter().filter_map(|k| carry::restore(k).err().map(|e| (k.clone(), e))).collect();
+        let mut good: Vec<Kept> = plain.into_iter().filter(|k| bad.iter().all(|b| b.0.key != k.key)).collect();
+        if !admin.is_empty() {
+            let file = dir.join("restore-admin.json");
+            store::save(dir, "restore-admin.json", &admin)?;
+            let said = self.with_rights(&[], Some(&file));
+            let _ = std::fs::remove_file(file);
+            for k in admin {
+                match said.iter().find(|(key, _)| *key == k.key || key.is_empty()) {
+                    Some((_, Job::Done(_))) => good.push(k),
+                    Some((_, Job::Failed(e))) => bad.push((k, e.clone())),
+                    _ => bad.push((k, "не получилось".into())),
+                }
+            }
+        }
+        let left: Vec<Kept> = later.iter().cloned().chain(bad.iter().map(|b| b.0.clone())).collect();
+        self.set_pending(left);
+        let mut text = if good.is_empty() { String::new() } else { format!("Настройки вернулись: {}. Прежние лежат в {}. ", names(&good), old.display()) };
+        for (k, e) in &bad {
+            text += &format!("{}: {e}. ", names(std::slice::from_ref(k)));
+        }
+        if !later.is_empty() {
+            text += &format!("Ждут установки: {}.", names(&later));
+        }
+        if bad.is_empty() { Ok(text) } else { Err(text) }
     }
 
     fn finish(&self, i: &Item, r: Res<(String, Option<Record>)>) {
@@ -786,6 +1042,51 @@ impl Engine {
     }
 }
 
+/// Passes a step on only when it is worth drawing: a file has thousands of them.
+fn steps(mut f: impl FnMut(Job) -> bool) -> impl FnMut(Job) -> bool {
+    let mut last = (-1, true);
+    move |j: Job| {
+        let step = if let Job::Loading(p) = &j { p.map_or(0, |p| (p * 100.0) as i32) } else { 1000 };
+        if step != last.0 {
+            last = (step, f(j));
+        }
+        last.1
+    }
+}
+
+/// A link to a page with a file on GitHub becomes a link to the file.
+pub fn set_url(url: &str) -> String {
+    let url = url.trim();
+    if let Some((repo, file)) = url.strip_prefix("https://github.com/").and_then(|p| p.split_once("/blob/")) {
+        return format!("https://raw.githubusercontent.com/{repo}/{file}");
+    }
+    if url.starts_with("https://gist.github.com/") && !url.contains("/raw") {
+        return format!("{}/raw", url.trim_end_matches('/'));
+    }
+    url.into()
+}
+
+/// The life of the helper with administrator rights. It installs only programs of the built-in list that
+/// need these rights, and writes only settings of known programs, whatever it is told.
+pub fn helper(pipe: &str, restore: &str, keys: &[&str]) -> Res<()> {
+    let mut out = win::call_back(pipe)?;
+    let mut say = |key: &str, j: Job| serde_json::to_string(&(key, j)).is_ok_and(|l| out.write_all(format!("{l}\n").as_bytes()).is_ok());
+    for i in builtin().iter().filter(|i| i.admin && keys.contains(&i.key.as_str())) {
+        let r = install(i, Path::new(""), &mut steps(|j| say(&i.key, j)));
+        // Nobody listens any more: the user has pressed "stop" or closed the window.
+        if !say(&i.key, r.map_or_else(Job::Failed, |r| Job::Done(r.0))) {
+            return Ok(());
+        }
+    }
+    if restore != "-" {
+        let list: Vec<Kept> = std::fs::read(restore).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or("нет файла")?;
+        for k in list.iter().filter(|k| carry::place(&k.key).is_some_and(|p| p.admin)) {
+            say(&k.key, carry::restore(k).map_or_else(Job::Failed, |_| Job::Done(String::new())));
+        }
+    }
+    Ok(())
+}
+
 /// Copies this program to a permanent place and adds it to the Start menu.
 pub fn settle() -> Res<()> {
     let target = programs(r"HLRN\center").join("hlrn_center.exe");
@@ -853,6 +1154,28 @@ mod tests {
     }
 
     #[test]
+    fn search_tables() {
+        let t = "\r   - \rName          Id           Version  Match\n---------------------------------\nЯндекс Музыка Yandex.Music 5.133.2\n微信 A        Tencent.X    4.0      Tag: a b\nLong One 2    Bad…         1.0\n<extra lines>\n";
+        let f = found(t);
+        assert_eq!(f.iter().map(|f| (f.name.as_str(), f.id.as_str(), f.version.as_str())).collect::<Vec<_>>(), [("Яндекс Музыка", "Yandex.Music", "5.133.2"), ("微信 A", "Tencent.X", "4.0")]);
+        assert!(found("No package found matching input criteria.").is_empty() && found("").is_empty());
+    }
+
+    #[test]
+    fn small_things() {
+        assert_eq!(set_url(" https://github.com/a/b/blob/main/s.json "), "https://raw.githubusercontent.com/a/b/main/s.json");
+        assert_eq!(set_url("https://gist.github.com/a/1f/"), "https://gist.github.com/a/1f/raw");
+        assert_eq!(plain("## Новое\r\n\r\n\r\n- **а** `b`\n<img>\n"), "Новое\n\n- а b");
+        let mut n = 0;
+        let mut f = steps(|_| { n += 1; true });
+        for i in 0..1000 {
+            f(Job::Loading(Some(i as f32 / 1000.0)));
+        }
+        drop(f);
+        assert_eq!(n, 100);
+    }
+
+    #[test]
     fn yml_is_read() {
         let y = yml("version: 1.75.3\nfiles:\n  - url: X.exe\n    sha512: no\npath: C-1.75.3.exe\nsha512: bJ==\nreleaseDate: 'x'\n").unwrap();
         assert_eq!((y.version.as_str(), y.file.as_str(), y.sha512.as_str()), ("1.75.3", "C-1.75.3.exe", "bJ=="));
@@ -869,6 +1192,9 @@ mod tests {
         let s = |k: &str| judge(all.iter().find(|i| i.key == k).unwrap(), &f);
         assert!(s("Valve.Steam").installed.is_none() && s("qBittorrent.qBittorrent").update && s("7zip.7zip").update);
         assert!(s("NZXT.CAM").installed.is_some() && !s("NZXT.CAM").update);
+        f.held.insert("7zip.7zip".into());
+        let held = judge(all.iter().find(|i| i.key == "7zip.7zip").unwrap(), &f);
+        assert!(held.held && !held.update && held.latest.is_some());
     }
 
     #[test]

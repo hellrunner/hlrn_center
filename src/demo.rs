@@ -1,6 +1,6 @@
 //! Made-up state for `--demo`: for screenshots and for a safe look around. Nothing is installed.
 use crate::catalog::Own;
-use crate::engine::{Job, State, Winget};
+use crate::engine::{Found, Job, Search, State, Winget};
 use crate::store::Record;
 use crate::win::Installed;
 
@@ -16,8 +16,15 @@ pub fn fill(s: &mut State) {
         s.facts.latest.insert(k.into(), v.into());
     }
     s.facts.records.insert("hlrn_bluetooth".into(), Record { version: "v0.8.0".into(), path: std::env::current_exe().unwrap_or_default() });
+    s.facts.notes.insert("hlrn_autostart".into(), "Новая вкладка \"Сон\": кто будил компьютер, кто не даёт ему уснуть прямо сейчас и кому можно запретить его будить.".into());
     s.winget = Winget::Ready;
     s.judge();
+}
+
+/// The answer to a search for "fire".
+pub fn search(s: &mut State) {
+    let hit = |name: &str, id: &str, version: &str| Found { name: name.into(), id: id.into(), version: version.into() };
+    s.search = Search::Ready(vec![hit("Firefox Developer Edition", "Mozilla.Firefox.DeveloperEdition", "163.0"), hit("FireAlpaca", "FireAlpaca.FireAlpaca", "2.13.4"), hit("Firezone", "Firezone.Client.GUI", "1.5.8")]);
 }
 
 pub fn work(s: &mut State) {

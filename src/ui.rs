@@ -1,7 +1,8 @@
 //! The window: groups on the left, programs of the chosen group on the right.
+use crate::carry;
 use crate::catalog::{Group, Item, Own, Source, parse};
 use crate::demo;
-use crate::engine::{self, Engine, Job, State, Status, Winget, in_group};
+use crate::engine::{self, Engine, Found, Job, Search, State, Status, Winget, in_group};
 use crate::store::{self, Set, Settings};
 use crate::theme::*;
 use crate::win;
@@ -24,6 +25,8 @@ pub enum Page {
     /// Everything in the queue.
     Work,
     Settings,
+    /// Only for `--demo`: the list with a finished search.
+    Search,
 }
 
 /// What a click inside the list asks for; done after the list is drawn.
@@ -33,6 +36,8 @@ enum Act {
     Site(String),
     Remove(Item),
     Forget(String),
+    Hold(String),
+    Notes(String),
 }
 
 pub struct App {
@@ -45,6 +50,13 @@ pub struct App {
     /// The own link being typed.
     own: Own,
     own_error: Option<String>,
+    /// The text in the search field.
+    find: String,
+    /// The key of a program whose news are open.
+    notes: Option<String>,
+    set_link: String,
+    /// Programs whose settings can be saved.
+    present: Vec<&'static str>,
     message: Option<(String, Color32)>,
     settings: Settings,
     saved: Settings,
@@ -52,10 +64,21 @@ pub struct App {
     /// A file dialog lives in its own thread: true for saving.
     files: (mpsc::Sender<(bool, PathBuf)>, mpsc::Receiver<(bool, PathBuf)>),
     art: Art,
+    /// Where to put a picture of the window, see `HLRN_SHOT`.
+    shot: Option<PathBuf>,
 }
 
 impl App {
     pub fn new(ctx: &egui::Context, demo: bool, page: Page) -> Self {
+        let mut app = Self::build(ctx, demo, page);
+        if demo && page == Page::Search {
+            (app.page, app.find) = (Page::List(None), "fire".into());
+            demo::search(&mut app.engine.shared.state());
+        }
+        app
+    }
+
+    fn build(ctx: &egui::Context, demo: bool, page: Page) -> Self {
         setup_style(ctx);
         let dir = if demo { None } else { store::data_dir() };
         let settings = dir.as_deref().map(Settings::load).unwrap_or_default();
@@ -70,7 +93,12 @@ impl App {
             }
         } else {
             let own = engine.dir.as_deref().map(|d| store::load(d, "own.json")).unwrap_or_default();
-            engine.shared.state().set_own(own);
+            {
+                let mut s = engine.shared.state();
+                s.pending = engine.dir.as_deref().map(|d| store::load(d, "restore.json")).unwrap_or_default();
+                s.facts.held = settings.held.clone();
+                s.set_own(own);
+            }
             engine::sweep_all();
             engine.check();
         }
@@ -82,12 +110,17 @@ impl App {
             sure: None,
             own: Own { name: String::new(), link: String::new() },
             own_error: None,
+            find: String::new(),
+            notes: None,
+            set_link: String::new(),
+            present: if demo { vec!["MSI Afterburner", "qBittorrent", "VLC"] } else { carry::present().iter().map(|p| p.name).collect() },
             message: None,
             folder: settings.folder.display().to_string(),
             saved: settings.clone(),
             settings,
             files: mpsc::channel(),
             art: Art::new(ctx),
+            shot: std::env::var_os("HLRN_SHOT").map(PathBuf::from),
         }
     }
 
@@ -188,9 +221,10 @@ impl App {
 
     /// Lines above the list: a new version of this program, trouble with winget or sites.
     fn notices(&mut self, ui: &mut egui::Ui) {
-        let (me, winget, trouble) = {
+        let (me, winget, trouble, news, waiting, working) = {
             let s = self.engine.shared.state();
-            (s.me.clone(), s.winget, s.trouble.clone())
+            let waiting: Vec<&str> = s.pending.iter().filter_map(|k| carry::place(&k.key)).map(|p| p.name).collect();
+            (s.me.clone(), s.winget, s.trouble.clone(), s.news.clone(), waiting.join(", "), s.working)
         };
         if let Some(v) = me {
             notice(ui, GREEN, |ui| {
@@ -218,11 +252,25 @@ impl App {
         if let Some(t) = trouble {
             notice(ui, AMBER, |ui| _ = ui.add(egui::Label::new(RichText::new(t).size(13.0)).wrap()));
         }
-        if let Some((t, c)) = self.message.clone() {
+        if !waiting.is_empty() {
+            notice(ui, GREEN, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(!working, egui::Button::new("Не надо")).clicked() {
+                        self.engine.set_pending(vec![]);
+                    }
+                    if ui.add_enabled(!working && !self.demo, main_button("Вернуть")).on_hover_text("Прежние настройки сохранятся в отдельной папке").clicked() {
+                        self.engine.restore();
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(format!("Можно вернуть настройки: {waiting}")).wrap()));
+                });
+            });
+        }
+        if let Some((t, c)) = self.message.clone().or(news.map(|t| (t, GREEN))) {
             notice(ui, c, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Понятно").clicked() {
                         self.message = None;
+                        self.engine.shared.state().news = None;
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(t).wrap()));
                 });
@@ -230,19 +278,105 @@ impl App {
         }
     }
 
+    /// The field over the list: it narrows the list at once and asks winget on Enter.
+    fn search_field(&mut self, ui: &mut egui::Ui) {
+        let busy = self.engine.shared.state().search == Search::Busy;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let typed = !self.find.trim().is_empty();
+                let ask = ui.add_enabled(typed && !busy, main_button("Искать в winget")).on_hover_text("Тысячи программ из каталога Windows").clicked();
+                let r = ui.add(egui::TextEdit::singleline(&mut self.find).hint_text("Найти программу").char_limit(60).margin(egui::Margin::symmetric(10, 6)).desired_width(ui.available_width()));
+                if r.changed() {
+                    let mut s = self.engine.shared.state();
+                    if s.search != Search::Busy {
+                        s.search = Search::None;
+                    }
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ask || enter && typed && !busy) && !self.demo {
+                    self.engine.search(&self.find);
+                }
+            });
+        });
+    }
+
+    /// What winget has found, without what the list has already.
+    fn found(&mut self, ui: &mut egui::Ui) {
+        let (search, known) = {
+            let s = self.engine.shared.state();
+            let known: BTreeSet<String> = s.items.iter().filter_map(|i| if let Source::Winget(id) = &i.source { Some(id.to_lowercase()) } else { None }).collect();
+            (s.search.clone(), known)
+        };
+        let dim = |ui: &mut egui::Ui, t: &str| _ = ui.label(RichText::new(t).size(13.0).color(DIM));
+        let list = match search {
+            Search::None => return,
+            Search::Busy => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    dim(ui, "Ищу в winget...");
+                });
+                return;
+            }
+            Search::Failed(e) => {
+                ui.colored_label(RED, e);
+                return;
+            }
+            Search::Ready(l) => l,
+        };
+        dim(ui, "Нашлось в winget");
+        let list: Vec<Found> = list.into_iter().filter(|f| !known.contains(&f.id.to_lowercase())).collect();
+        if list.is_empty() {
+            dim(ui, "Ничего нового. Попробуй написать по-английски.");
+        }
+        for f in list {
+            card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Добавить").clicked() {
+                        self.add_found(&f);
+                    }
+                    ui.label(RichText::new(f.version.chars().take(16).collect::<String>()).size(13.0).color(DIM));
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.add(egui::Label::new(bold(f.name.as_str(), 14.5)).truncate());
+                        ui.add(egui::Label::new(RichText::new(&f.id).size(12.5).color(DIM)).truncate());
+                    });
+                }));
+            });
+        }
+    }
+
+    fn add_found(&mut self, f: &Found) {
+        let mut own = self.engine.shared.state().own.clone();
+        let new = Own { name: f.name.clone(), link: f.id.clone() };
+        if let Some(i) = new.item() {
+            self.ticked.insert(i.key);
+        }
+        own.push(new);
+        self.save_own(own);
+        self.message = Some((format!("{}: добавлено в \"Свои ссылки\" и отмечено", f.name), GREEN));
+        if !self.demo {
+            self.engine.check();
+        }
+    }
+
     fn programs(&mut self, ui: &mut egui::Ui) {
         let mut act = None;
+        let find = if self.page == Page::Work { String::new() } else { self.find.trim().to_lowercase() };
+        if self.page != Page::Work {
+            self.search_field(ui);
+        }
         {
             let shared = self.engine.shared.clone();
             let s = shared.state();
             let groups: Vec<Option<Group>> = match self.page {
+                Page::List(_) if !find.is_empty() => vec![None],
                 Page::List(None) => Group::ALL.map(Some).into(),
                 Page::List(g) => vec![g],
                 _ => vec![None],
             };
             for g in groups {
-                let list: Vec<&Item> = in_group(&s.items, g).filter(|i| self.page != Page::Work || s.jobs.contains_key(&i.key)).collect();
-                if self.page == Page::List(None) && !list.is_empty() {
+                let list: Vec<&Item> = in_group(&s.items, g).filter(|i| self.page != Page::Work || s.jobs.contains_key(&i.key)).filter(|i| find.is_empty() || i.name.to_lowercase().contains(&find)).collect();
+                if self.page == Page::List(None) && !list.is_empty() && find.is_empty() {
                     ui.label(RichText::new(g.map_or("", Group::name)).size(13.0).color(DIM));
                 }
                 for i in list {
@@ -250,7 +384,9 @@ impl App {
                 }
             }
         }
-        if self.page == Page::List(Some(Group::Own)) {
+        if self.page != Page::Work && !find.is_empty() {
+            self.found(ui);
+        } else if self.page == Page::List(Some(Group::Own)) {
             self.add_own(ui);
         }
         match act {
@@ -262,6 +398,15 @@ impl App {
             }
             Some(Act::Open(p)) => _ = (!self.demo).then(|| win::open(p)),
             Some(Act::Site(u)) => win::open(u),
+            Some(Act::Hold(k)) => {
+                if !self.settings.held.remove(&k) {
+                    self.settings.held.insert(k);
+                }
+                let mut s = self.engine.shared.state();
+                s.facts.held = self.settings.held.clone();
+                s.judge();
+            }
+            Some(Act::Notes(k)) => self.notes = if self.notes.as_ref() == Some(&k) { None } else { Some(k) },
             Some(Act::Forget(key)) => {
                 let own = self.engine.shared.state().own.iter().filter(|o| o.item().is_none_or(|i| i.key != key)).cloned().collect();
                 self.ticked.remove(&key);
@@ -308,6 +453,12 @@ impl App {
                             if i.group == Group::Own && ui.add(quiet("Убрать")).on_hover_text("Убрать из списка. Скачанное останется").clicked() {
                                 act = Some(Act::Forget(i.key.clone()));
                             }
+                            if (x.update || x.held) && ui.add(quiet(if x.held { "Обновлять" } else { "Не обновлять" })).on_hover_text("\"Обновить всё\" пропускает такие программы").clicked() {
+                                act = Some(Act::Hold(i.key.clone()));
+                            }
+                            if s.facts.notes.get(&i.key).is_some_and(|n| !n.is_empty()) && ui.add(quiet("Что нового")).clicked() {
+                                act = Some(Act::Notes(i.key.clone()));
+                            }
                             if x.mine && matches!(i.source, Source::App { .. }) {
                                 let sure = self.sure.as_deref() == Some(&i.key);
                                 if ui.add(if sure { main_button("Точно удалить?").small() } else { quiet("Удалить") }).clicked() {
@@ -332,6 +483,10 @@ impl App {
                         });
                     });
                 });
+                if let Some(n) = s.facts.notes.get(&i.key).filter(|n| !n.is_empty() && self.notes.as_deref() == Some(&i.key)) {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(n).size(13.0)).wrap());
+                }
                 if let Some(Job::Loading(p)) = job {
                     let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
                     ui.painter().rect_filled(bar, 1.0, veil(22));
@@ -392,7 +547,13 @@ impl App {
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
             ui.label(bold("Мой набор", 16.0));
-            ui.add(egui::Label::new(RichText::new("Сохрани список в файл и положи его в облако. После переустановки Windows открой файл здесь, и всё нужное отметится само.").size(13.0).color(DIM)).wrap());
+            let small = |ui: &mut egui::Ui, t: &str| _ = ui.add(egui::Label::new(RichText::new(t).size(13.0).color(DIM)).wrap());
+            small(ui, "Сохрани набор в файл и положи его в облако или на флешку. После переустановки Windows открой файл здесь: нужное отметится само, а настройки программ можно будет вернуть.");
+            ui.checkbox(&mut self.settings.carry, "Вместе с настройками программ");
+            if self.settings.carry {
+                let t = if self.present.is_empty() { "Сейчас сохранять нечего.".into() } else { format!("Есть что сохранить: {}. Паролей в файле не будет, но не выкладывай его для всех.", self.present.join(", ")) };
+                small(ui, &t);
+            }
             ui.horizontal(|ui| {
                 for (save, text) in [(true, "Сохранить в файл"), (false, "Открыть файл")] {
                     if ui.button(text).clicked() && !self.demo {
@@ -406,6 +567,17 @@ impl App {
                     }
                 }
             });
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let good = self.set_link.trim().starts_with("https://");
+                    if ui.add_enabled(good && !self.demo, egui::Button::new("Загрузить")).clicked() {
+                        self.engine.fetch_set(self.set_link.clone());
+                    }
+                    let w = ui.available_width();
+                    ui.add(egui::TextEdit::singleline(&mut self.set_link).hint_text("Или ссылка на набор, например с GitHub").char_limit(2000).desired_width(w));
+                });
+            });
+            small(ui, "По ссылке загружается только список программ, без настроек.");
         });
         card(ui, |ui| {
             ui.label("Папка для файлов из своих ссылок");
@@ -453,22 +625,32 @@ impl App {
             let set = {
                 let s = self.engine.shared.state();
                 let have = |i: &&Item| if self.ticked.is_empty() { s.status.get(&i.key).is_some_and(|x| x.installed.is_some()) || i.group == Group::Own } else { self.ticked.contains(&i.key) };
-                Set { chosen: s.items.iter().filter(have).map(|i| i.key.clone()).collect(), own: s.own.clone() }
+                let settings = if self.settings.carry && !self.demo { carry::collect() } else { vec![] };
+                Set { chosen: s.items.iter().filter(have).map(|i| i.key.clone()).collect(), own: s.own.clone(), held: self.settings.held.clone(), settings }
             };
             let (dir, name) = (file.parent().unwrap_or(file), file.file_name().unwrap_or_default().to_string_lossy());
             self.message = Some(match store::save(dir, &name, &set) {
-                Ok(()) => (format!("Сохранено программ: {}", set.chosen.len()), GREEN),
+                Ok(()) => (format!("Сохранено программ: {}, с настройками: {}", set.chosen.len(), set.settings.len()), GREEN),
                 Err(e) => (e, RED),
             });
             return;
         }
-        let set = match store::read_set(file) {
+        self.take_set(store::read_set(file));
+    }
+
+    fn take_set(&mut self, set: Result<Set, String>) {
+        let set = match set {
             Ok(s) => s,
             Err(e) => {
                 self.message = Some((e, RED));
                 return;
             }
         };
+        if !set.settings.is_empty() {
+            self.engine.set_pending(set.settings);
+        }
+        self.settings.held.extend(set.held);
+        self.engine.shared.state().facts.held = self.settings.held.clone();
         let mut own = self.engine.shared.state().own.clone();
         for o in set.own {
             if own.iter().all(|x| x.link != o.link) {
@@ -498,7 +680,7 @@ impl App {
             if working {
                 ui.spinner();
                 let stopping = self.engine.shared.stop.load(Relaxed);
-                ui.label(RichText::new(if stopping { "Закончу текущую программу и остановлюсь" } else { "Windows может спросить разрешение: смотри мигающий значок на панели задач" }).size(13.0).color(DIM));
+                ui.label(RichText::new(if stopping { "Закончу текущую программу и остановлюсь" } else { "Windows спросит разрешение: смотри мигающий значок на панели задач" }).size(13.0).color(DIM));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(!stopping, egui::Button::new("Остановить")).clicked() {
                         self.engine.shared.stop.store(true, Relaxed);
@@ -541,6 +723,10 @@ impl App {
         }
         while let Ok((save, file)) = self.files.1.try_recv() {
             self.file_chosen(save, &file);
+        }
+        let incoming = self.engine.shared.state().incoming.take();
+        if let Some(set) = incoming {
+            self.take_set(set);
         }
         if self.page == Page::Work && self.engine.shared.state().jobs.is_empty() {
             self.page = Page::List(None);
@@ -590,6 +776,7 @@ fn state_text(x: &Status, job: Option<&Job>) -> (String, Color32) {
     }
     let show = |v: &str| v.trim_start_matches('v').chars().take(16).collect::<String>();
     match (&x.installed, &x.latest) {
+        (Some(v), _) if x.held => (format!("{}, не обновляется", show(v)), DIM),
         (Some(old), Some(new)) if x.update => (format!("{}, есть {}", show(old), show(new)), AMBER),
         (Some(v), _) if v.is_empty() || v.eq_ignore_ascii_case("unknown") => ("Установлено".into(), GREEN),
         (Some(v), _) => (format!("Установлено {}", show(v)), GREEN),
@@ -638,6 +825,15 @@ impl eframe::App for App {
     /// Drawn only when something changes: an idle window costs nothing.
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.draw(ui);
+        // For README pictures: raw RGBA of the window, works with the screen off too.
+        if let Some(file) = self.shot.take() {
+            let ctx = ui.ctx().clone();
+            ui.ctx().request_screenshot(move |i| {
+                let _ = std::fs::write(file, i.pixels().iter().flat_map(|p| p.to_array()).collect::<Vec<u8>>());
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            });
+        }
     }
 }
 
@@ -695,6 +891,14 @@ mod tests {
             let mut own = a.engine.shared.state().own.clone();
             own.push(Own { name: "Длинное имя ".repeat(12), link: format!("https://a.b/{}.zip", "x".repeat(300)) });
             a.save_own(own);
+            let long = Found { name: "Имя ".repeat(80), id: "A.b".repeat(80), version: "1.2.3".repeat(9) };
+            {
+                let mut s = a.engine.shared.state();
+                s.pending = carry::PLACES.iter().map(|p| carry::Kept { key: p.key.into(), files: vec![] }).collect();
+                s.search = Search::Ready(vec![long]);
+            }
+            a.notes = Some("hlrn_autostart".into());
+            a.find = if page == Page::List(None) { "h".into() } else { String::new() };
             frame(&mut a, &ctx, vec![]);
             let shown = frame(&mut a, &ctx, vec![]);
             for (n, (t, r)) in shown.iter().enumerate() {
@@ -752,9 +956,48 @@ mod tests {
     }
 
     #[test]
+    fn versions_are_held() {
+        let (mut a, ctx) = app(Page::List(Some(Group::Work)));
+        let pos = at(&mut a, &ctx, "7-Zip");
+        frame(&mut a, &ctx, vec![Event::PointerMoved(pos)]);
+        click(&mut a, &ctx, "Не обновлять");
+        assert!(a.settings.held.contains("7zip.7zip") && has(&mut a, &ctx, "26.04, не обновляется") && has(&mut a, &ctx, "Обновить всё: 2"));
+        click(&mut a, &ctx, "Обновлять");
+        assert!(a.settings.held.is_empty() && has(&mut a, &ctx, "Обновить всё: 3"));
+    }
+
+    #[test]
+    fn news_open_and_close() {
+        let (mut a, ctx) = app(Page::List(Some(Group::Hlrn)));
+        let pos = at(&mut a, &ctx, "hlrn_autostart");
+        frame(&mut a, &ctx, vec![Event::PointerMoved(pos)]);
+        click(&mut a, &ctx, "Что нового");
+        assert!(has(&mut a, &ctx, "кто будил компьютер") && a.ticked.is_empty());
+        click(&mut a, &ctx, "Что нового");
+        assert!(!has(&mut a, &ctx, "кто будил компьютер"));
+    }
+
+    #[test]
+    fn programs_are_found() {
+        let (mut a, ctx) = app(Page::List(None));
+        a.find = "ste".into();
+        assert!(has(&mut a, &ctx, "Steam") && !has(&mut a, &ctx, "Discord"));
+        let hit = |n: &str, id: &str| Found { name: n.into(), id: id.into(), version: "1.0".into() };
+        a.engine.shared.state().search = Search::Ready(vec![hit("Steam", "Valve.Steam"), hit("Steam Link", "Valve.SteamLink"), hit("Steam CMD", "Valve.SteamCMD")]);
+        let (one, two) = (at(&mut a, &ctx, "Steam Link"), at(&mut a, &ctx, "Steam CMD"));
+        assert!((40.0..90.0).contains(&(two.y - one.y)));
+        a.engine.shared.state().search = Search::Ready(vec![hit("Steam", "Valve.Steam"), hit("Steam Link", "Valve.SteamLink")]);
+        assert!(!has(&mut a, &ctx, "Valve.Steam\n") && has(&mut a, &ctx, "Valve.SteamLink"));
+        click(&mut a, &ctx, "Добавить");
+        assert!(a.ticked.contains("own:Valve.SteamLink") && a.engine.shared.state().own.len() == 4);
+        assert!(has(&mut a, &ctx, "Ничего нового"));
+    }
+
+    #[test]
     fn sets_travel() {
         let file = std::env::temp_dir().join(format!("hlrn-center-set-{}.json", std::process::id()));
         let (mut a, _ctx) = app(Page::Settings);
+        a.settings.held.insert("7zip.7zip".into());
         a.file_chosen(true, &file);
         let (mut b, _ctx) = app(Page::Settings);
         {
@@ -764,6 +1007,7 @@ mod tests {
         }
         b.file_chosen(false, &file);
         std::fs::remove_file(&file).unwrap();
+        assert!(b.settings.held.contains("7zip.7zip") && b.engine.shared.state().facts.held.len() == 1);
         assert!(b.ticked.contains("Valve.Steam") && !b.ticked.contains("7zip.7zip") && !b.ticked.contains("Discord.Discord"));
         assert_eq!((b.engine.shared.state().own.len(), b.ticked.iter().filter(|k| k.starts_with("own:")).count()), (3, 3));
     }

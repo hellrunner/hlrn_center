@@ -1,7 +1,8 @@
 //! Settings, the user's own links and what was installed: three small files.
+use crate::carry::Kept;
 use crate::catalog::{Own, parse};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -12,12 +13,16 @@ pub struct Settings {
     pub texture: bool,
     /// Where files from own links go.
     pub folder: PathBuf,
+    /// Programs that "update all" leaves alone, by `Item::key`.
+    pub held: BTreeSet<String>,
+    /// Put settings of programs into the saved list.
+    pub carry: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-        Self { opacity: 85, texture: true, folder: home.join(r"Downloads\hlrn_center") }
+        Self { opacity: 85, texture: true, folder: home.join(r"Downloads\hlrn_center"), held: BTreeSet::new(), carry: true }
     }
 }
 
@@ -35,6 +40,8 @@ pub type Records = BTreeMap<String, Record>;
 pub struct Set {
     pub chosen: Vec<String>,
     pub own: Vec<Own>,
+    pub held: BTreeSet<String>,
+    pub settings: Vec<Kept>,
 }
 
 /// A `data` folder next to the exe makes the program portable.
@@ -67,10 +74,13 @@ impl Settings {
 
 /// Reads a saved list. Links this program would not accept by hand are not accepted from a file either.
 pub fn read_set(file: &Path) -> Result<Set, String> {
-    let b = std::fs::read(file).map_err(|e| format!("Файл не читается: {e}"))?;
-    let mut s: Set = serde_json::from_slice(&b).map_err(|_| "Это не список программ hlrn_center".to_string())?;
+    parse_set(&std::fs::read(file).map_err(|e| format!("Файл не читается: {e}"))?)
+}
+
+pub fn parse_set(b: &[u8]) -> Result<Set, String> {
+    let mut s: Set = serde_json::from_slice(b).map_err(|_| "Это не список программ hlrn_center".to_string())?;
     s.own.retain(|o| !o.name.trim().is_empty() && parse(&o.link).is_ok());
-    if s.own.is_empty() && s.chosen.is_empty() { Err("В файле нет программ".into()) } else { Ok(s) }
+    if s.own.is_empty() && s.chosen.is_empty() && s.settings.is_empty() { Err("В файле нет программ".into()) } else { Ok(s) }
 }
 
 #[cfg(test)]
@@ -81,7 +91,7 @@ mod tests {
     fn files() {
         let dir = std::env::temp_dir().join(format!("hlrn-center-store-{}", std::process::id()));
         assert_eq!(Settings::load(&dir), Settings::default());
-        let s = Settings { opacity: 50, texture: false, folder: r"D:\x".into() };
+        let s = Settings { opacity: 50, texture: false, folder: r"D:\x".into(), held: ["a".to_string()].into(), carry: false };
         save(&dir, "settings.json", &s).unwrap();
         assert_eq!(Settings::load(&dir), s);
         std::fs::write(dir.join("settings.json"), r#"{"opacity": 1, "folder": "x"}"#).unwrap();

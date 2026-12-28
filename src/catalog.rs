@@ -56,6 +56,8 @@ pub struct Item {
     /// How Windows names it among installed programs, lower case. "=x": the whole name, otherwise its beginning.
     pub reg: &'static str,
     pub site: String,
+    /// Its installer needs administrator rights, see "Scope" in the winget manifests.
+    pub admin: bool,
 }
 
 impl Item {
@@ -70,9 +72,14 @@ impl Item {
     }
 }
 
+/// Installed for the whole computer. The rest goes to the user's own folders and must not be run as administrator.
+const ADMIN: [&str; 10] = [
+    "7zip.7zip", "Bambulab.Bambustudio", "Google.Chrome.EXE", "Guru3D.Afterburner", "NZXT.CAM", "Valve.Steam", "VideoLAN.VLC", "capacities", "qBittorrent.qBittorrent", "telemost",
+];
+
 pub fn builtin() -> Vec<Item> {
     use Group::*;
-    let item = |key: &str, name: &str, note: &str, group, source, reg, site: &str| Item { key: key.into(), name: name.into(), note: note.into(), group, source, reg, site: site.into() };
+    let item = |key: &str, name: &str, note: &str, group, source, reg, site: &str| Item { key: key.into(), name: name.into(), note: note.into(), group, source, reg, site: site.into(), admin: ADMIN.contains(&key) };
     let hlrn = |repo: &'static str, exe, dir, setup, note: &str| {
         let name = repo.rsplit('/').next().unwrap();
         item(name, name, note, Hlrn, Source::App { repo, exe, dir, setup }, if setup { "=hlrn_autostart" } else { "" }, &format!("https://github.com/{repo}"))
@@ -150,7 +157,7 @@ impl Own {
             Source::File(u) => ("Файл из интернета", u.clone()),
             _ => ("Добавлено тобой", String::new()),
         };
-        Some(Item { key: format!("own:{}", self.link), name: self.name.clone(), note: note.into(), group: Group::Own, source, reg: "", site })
+        Some(Item { key: format!("own:{}", self.link), name: self.name.clone(), note: note.into(), group: Group::Own, source, reg: "", site, admin: false })
     }
 }
 
@@ -208,6 +215,8 @@ mod tests {
     #[test]
     fn list_is_sound() {
         let all = builtin();
+        assert!(ADMIN.iter().all(|k| all.iter().any(|i| i.key == *k)));
+        assert!(crate::carry::PLACES.iter().all(|p| all.iter().any(|i| i.key == p.key)));
         for (i, a) in all.iter().enumerate() {
             assert!(all[..i].iter().all(|b| b.key != a.key), "{}", a.key);
             assert!(a.reg == a.reg.to_lowercase() && a.site.starts_with("https://"));

@@ -2,16 +2,19 @@
 use sha2::{Digest, Sha256, Sha512};
 use std::ffi::c_void;
 use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, GetFileVersionInfoSizeW, GetFileVersionInfoW, PIPE_ACCESS_INBOUND, ReadFile, VS_FIXEDFILEINFO, VerQueryValueW};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IPersistFile};
+use windows::Win32::System::Pipes::*;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Controls::Dialogs::*;
-use windows::Win32::UI::Shell::{IShellLinkW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW, ShellLink};
+use windows::Win32::UI::Shell::{IShellLinkW, IsUserAnAdmin, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW, SW_SHOWNORMAL};
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
 use winreg::RegKey;
@@ -149,7 +152,31 @@ pub fn text(url: &str) -> Res<String> {
     String::from_utf8(out).map_err(|_| "Непонятный ответ сайта".into())
 }
 
-fn base64(b: &[u8]) -> String {
+pub fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let mut out = vec![];
+    for c in s.as_bytes().chunks(4) {
+        let end = c.iter().position(|b| *b == b'=').unwrap_or(c.len());
+        if c.len() != 4 || end < 2 {
+            return None;
+        }
+        let mut n = 0u32;
+        for b in &c[..end] {
+            n = n << 6 | match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            } as u32;
+        }
+        n <<= 6 * (4 - end);
+        out.extend(&n.to_be_bytes()[1..end]);
+    }
+    Some(out)
+}
+
+pub fn base64(b: &[u8]) -> String {
     const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::new();
     for c in b.chunks(3) {
@@ -213,6 +240,121 @@ pub fn powershell(script: &str, env: &[(&str, &Path)]) -> Res<(u32, String)> {
 pub fn signer(file: &Path) -> Option<String> {
     let (_, out) = powershell("$s = Get-AuthenticodeSignature -LiteralPath $env:HLRN_FILE; if ($s.Status -eq 'Valid') { $s.SignerCertificate.Subject }", &[("HLRN_FILE", file)]).ok()?;
     Some(out.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub fn is_admin() -> bool {
+    unsafe { IsUserAnAdmin().as_bool() }
+}
+
+/// "2026-12-28 13-05-09", fit for a folder name.
+pub fn stamp() -> String {
+    let t = unsafe { GetLocalTime() };
+    format!("{}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+/// A second copy of this program with administrator rights, so that Windows asks only once.
+/// It gets its whole task in the command line, which the user agrees to, and only talks back:
+/// nothing can be sent to it later.
+pub struct Helper {
+    pipe: HANDLE,
+    process: isize,
+    rest: Vec<u8>,
+}
+
+pub enum Said {
+    Line(String),
+    Nothing,
+    End,
+}
+
+pub const PIPE: &str = r"\\.\pipe\hlrn_center-";
+
+impl Helper {
+    /// `admin`: false only in checks.
+    pub fn start(args: &str, admin: bool) -> Res<Self> {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("{PIPE}{}-{n}", std::process::id());
+        let exe = HSTRING::from(std::env::current_exe().map_err(err)?.as_os_str());
+        let args = HSTRING::from(format!("--helper {name} {args}"));
+        unsafe {
+            let pipe = CreateNamedPipeW(&HSTRING::from(&name), PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 0, 65536, 0, None);
+            if pipe.is_invalid() {
+                return Err(err(windows::core::Error::from_thread()));
+            }
+            let mut me = Self { pipe, process: 0, rest: vec![] };
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut i = SHELLEXECUTEINFOW {
+                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+                lpVerb: if admin { w!("runas") } else { w!("open") },
+                lpFile: PCWSTR(exe.as_ptr()),
+                lpParameters: PCWSTR(args.as_ptr()),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            ShellExecuteExW(&mut i).map_err(|e| if e.code().0 as u32 == 0x8007_04C7 { "Ты не дал разрешение".to_string() } else { e.message() })?;
+            me.process = i.hProcess.0 as isize;
+            // If it dies before it connects, this takes its place: the wait below must end.
+            let process = me.process;
+            std::thread::spawn(move || {
+                WaitForSingleObject(HANDLE(process as *mut c_void), INFINITE);
+                let _ = std::fs::OpenOptions::new().write(true).open(name);
+            });
+            // An error here means that it has connected already.
+            let _ = ConnectNamedPipe(me.pipe, None);
+            Ok(me)
+        }
+    }
+
+    pub fn next(&mut self) -> Said {
+        loop {
+            if let Some(n) = self.rest.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.rest.drain(..=n).collect();
+                return Said::Line(String::from_utf8_lossy(&line).trim().into());
+            }
+            let (mut ready, mut b) = (0, [0u8; 4096]);
+            unsafe {
+                if PeekNamedPipe(self.pipe, None, 0, None, Some(&mut ready), None).is_err() {
+                    return Said::End;
+                }
+                if ready == 0 {
+                    return Said::Nothing;
+                }
+                let mut n = 0;
+                if ReadFile(self.pipe, Some(&mut b), Some(&mut n), None).is_err() || n == 0 {
+                    return Said::End;
+                }
+                self.rest.extend(&b[..n as usize]);
+            }
+        }
+    }
+
+    /// Hangs up. The helper finishes the program it is busy with and stops.
+    pub fn hang_up(mut self) {
+        unsafe {
+            _ = CloseHandle(std::mem::take(&mut self.pipe));
+            WaitForSingleObject(HANDLE(self.process as *mut c_void), INFINITE);
+        }
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        if !self.pipe.is_invalid() {
+            unsafe { _ = CloseHandle(self.pipe) };
+        }
+        // The process handle stays with the watching thread.
+    }
+}
+
+/// The helper's end of the pipe. The other side may learn who we are, but not act in our name.
+pub fn call_back(pipe: &str) -> Res<std::fs::File> {
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    if !pipe.starts_with(PIPE) {
+        return Err("чужой канал".into());
+    }
+    std::fs::OpenOptions::new().write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(pipe).map_err(err)
 }
 
 /// Starts an installer the way Explorer does, so that Windows may ask for rights, and waits for its end.
@@ -355,6 +497,11 @@ mod tests {
 
     #[test]
     fn base64_works() {
+        for n in 0..20u8 {
+            let b: Vec<u8> = (0..n).map(|i| i.wrapping_mul(97)).collect();
+            assert_eq!(unbase64(&base64(&b)), Some(b));
+        }
+        assert!(unbase64("abc").is_none() && unbase64("a===").is_none() && unbase64("ab!d").is_none());
         assert_eq!((base64(b"a"), base64(b"ab"), base64(b"abc")), ("YQ==".into(), "YWI=".into(), "YWJj".into()));
     }
 
