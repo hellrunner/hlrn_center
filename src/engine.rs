@@ -348,11 +348,33 @@ fn is_archive(name: &str) -> bool {
     [".zip", ".7z", ".rar", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2"].iter().any(|e| n.ends_with(e))
 }
 
-/// The tar of Windows reads zip, 7z and rar too, and keeps every file inside `to`.
+/// Unpacks into `to`, which must not exist yet. The tar of Windows reads zip, 7z and rar and keeps every file
+/// inside the folder, but it loses letters foreign to the system language. So it only sees a plain name
+/// in its current folder, and a zip with such letters inside goes to .NET.
 fn unpack(file: &Path, to: &Path) -> Res<()> {
-    std::fs::create_dir_all(to).map_err(err)?;
-    let o = std::process::Command::new(win::system("tar.exe")).arg("-xf").arg(file).arg("-C").arg(to).creation_flags(win::NO_WINDOW).stdin(std::process::Stdio::null()).output().map_err(err)?;
-    if o.status.success() { Ok(()) } else { Err("Архив не распаковался: он повреждён, с паролем или формат не поддерживается".into()) }
+    const PLAIN: &str = "hlrn_center.archive";
+    std::fs::create_dir(to).map_err(err)?;
+    let here = to.join(PLAIN);
+    std::fs::rename(file, &here).map_err(err)?;
+    let o = std::process::Command::new(win::system("tar.exe")).args(["-xf", PLAIN]).current_dir(to).creation_flags(win::NO_WINDOW).stdin(std::process::Stdio::null()).output();
+    std::fs::rename(&here, file).map_err(err)?;
+    if o.map_err(err)?.status.success() {
+        return Ok(());
+    }
+    let mut head = [0u8; 8];
+    let _ = std::fs::File::open(file).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
+    if head.starts_with(b"PK\x03\x04") {
+        if head[6] & 1 == 1 {
+            return Err("Архив с паролем, распакуй его сам".into());
+        }
+        std::fs::remove_dir_all(to).and_then(|_| std::fs::create_dir(to)).map_err(err)?;
+        // Old archives keep names in the DOS encoding of the system.
+        let script = "Add-Type -AssemblyName System.IO.Compression.FileSystem; try { [IO.Compression.ZipFile]::ExtractToDirectory($env:HLRN_ZIP, $env:HLRN_TO, [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::InstalledUICulture.TextInfo.OEMCodePage)) } catch { exit 1 }";
+        if win::powershell(script, &[("HLRN_ZIP", file), ("HLRN_TO", to)])?.0 == 0 {
+            return Ok(());
+        }
+    }
+    Err("Архив не распаковался: он повреждён, с паролем или с именами файлов на чужом языке".into())
 }
 
 /// `dir\name`, or `dir\name (2)` when that is taken: nothing of the user's is ever overwritten.
@@ -880,14 +902,20 @@ mod tests {
 
     #[test]
     fn archives() {
-        let d = dir("zip");
-        std::fs::write(d.join("внутри.txt"), "x").unwrap();
-        let o = std::process::Command::new(win::system("tar.exe")).args(["-a", "-cf", "a.zip", "внутри.txt"]).current_dir(&d).status().unwrap();
-        assert!(o.success());
-        unpack(&d.join("a.zip"), &d.join("out")).unwrap();
-        assert_eq!(std::fs::read_dir(d.join("out")).unwrap().count(), 1);
-        std::fs::write(d.join("bad.zip"), "junk").unwrap();
-        assert!(unpack(&d.join("bad.zip"), &d.join("bad")).is_err());
+        // Some of these letters are foreign to any system language.
+        let d = dir("zip папка 日本");
+        std::fs::write(d.join("внутри 日本.txt"), "x").unwrap();
+        let zip = d.join("архив.zip");
+        let (code, out) = win::powershell("Compress-Archive -Path (Join-Path $env:HLRN_DIR '*.txt') -DestinationPath $env:HLRN_ZIP", &[("HLRN_DIR", &d), ("HLRN_ZIP", &zip)]).unwrap();
+        assert!(code == 0 && zip.exists(), "{out}");
+        unpack(&zip, &d.join("вышло")).unwrap();
+        let names: Vec<_> = std::fs::read_dir(d.join("вышло")).unwrap().map(|f| f.unwrap().file_name()).collect();
+        assert_eq!(names, ["внутри 日本.txt"]);
+        let bad = d.join("bad.zip");
+        std::fs::write(&bad, "junk").unwrap();
+        assert!(unpack(&bad, &d.join("bad")).is_err() && bad.exists());
+        // An existing folder is never touched.
+        assert!(unpack(&zip, &d.join("вышло")).is_err() && zip.exists());
         assert!(is_archive("A.7Z") && is_archive("x.tar.gz") && !is_archive("x.exe"));
         std::fs::remove_dir_all(d).unwrap();
     }

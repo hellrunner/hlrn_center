@@ -1,6 +1,6 @@
 [package]
 name = "hlrn_center"
-version = "0.1.0"
+version = "0.1.1"
 description = "Installs and updates a set of programs on Windows"
 license = "MIT"
 repository = "https://github.com/hellrunner/hlrn_center"
