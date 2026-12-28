@@ -1,0 +1,31 @@
+name: Ошибка
+description: Что-то работает не так
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: Что случилось
+      description: Что ты сделал, чего ждал и что получилось. Если программа определилась неверно, приложи её строку из ответа `.\hlrn_center.exe --list | Out-String`.
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: Какую программу ставил или обновлял
+      placeholder: Discord
+  - type: input
+    id: version
+    attributes:
+      label: Версия hlrn_center
+      description: Видна в "Настройках"
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Версия Windows
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
