@@ -44,6 +44,10 @@ fn main() -> eframe::Result {
             let _ = engine::helper(pipe, restore, keys);
             return Ok(());
         }
+        ["--update"] => {
+            println!("{:?}", engine::update_now().map(|r| r.0));
+            return Ok(());
+        }
         // Settings of programs, without the list of programs.
         ["--save", file] => {
             let set = store::Set { settings: carry::collect(), ..Default::default() };
@@ -88,7 +92,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         _ => {
-            println!("--list | --install <program>... | --search <name> | --save <file> | --restore <file> | --get <program> <folder> | --no-focus | --demo [work|own|search|settings]");
+            println!("--list | --install <program>... | --update | --search <name> | --save <file> | --restore <file> | --get <program> <folder> | --no-focus | --demo [work|own|search|settings]");
             return Ok(());
         }
     };

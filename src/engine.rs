@@ -191,7 +191,7 @@ fn winget(args: &[&str]) -> Res<(u32, String)> {
     const INTERNAL: u32 = 0x8A15_0001;
     static TURN: Mutex<()> = Mutex::new(());
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let near = win::env_dir("LOCALAPPDATA")?.join(r"Microsoft\WindowsApps\winget.exe");
+    let near = winget_path()?;
     let call = || win::run(&near, args, &[]).or_else(|_| win::run(Path::new("winget.exe"), args, &[]));
     match call() {
         // Another program may be using winget too. An installation is never repeated by itself.
@@ -203,7 +203,11 @@ fn winget(args: &[&str]) -> Res<(u32, String)> {
     }
 }
 
-/// Only in checks: the helper runs without administrator rights.
+fn winget_path() -> Res<PathBuf> {
+    Ok(win::env_dir("LOCALAPPDATA")?.join(r"Microsoft\WindowsApps\winget.exe"))
+}
+
+/// Only in checks: the helper is used by an administrator too and gets no additional rights without administrator rights.
 fn plain_helper() -> bool {
     std::env::var_os("HLRN_PLAIN_HELPER").is_some()
 }
@@ -273,7 +277,7 @@ fn winget_result(code: u32) -> Res<String> {
         0x8A15_0011 => bad("Файл на сайте новее, чем знает winget. Повтори через день или скачай с сайта"),
         0x8A15_0014 => bad("winget не нашёл такой программы"),
         0x8A15_0010 => bad("Нет версии для этого компьютера"),
-        0x8A15_0056 => bad("Эту программу нельзя ставить с правами администратора. Запусти hlrn_center обычным способом"),
+        0x8A15_0056 => bad("Эту программу нельзя ставить с правами администратора. Повторить с обычными правами не вышло"),
         c => Err(format!("winget ответил ошибкой 0x{c:08X}")),
     }
 }
@@ -576,8 +580,12 @@ fn install(i: &Item, folder: &Path, tell: &mut Tell) -> Res<(String, Option<Reco
     match &i.source {
         Source::Winget(id) => {
             tell(Job::Installing);
-            let (code, _) = winget(&["install", "--id", id, "--exact", "--source", "winget", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"])
-                .map_err(|_| "winget не запускается".to_string())?;
+            let args = ["install", "--id", id, "--exact", "--source", "winget", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"];
+            let (mut code, _) = winget(&args).map_err(|_| "winget не запускается".to_string())?;
+            // Some installers, Spotify for one, refuse to work for an administrator.
+            if code == 0x8A15_0056 && win::is_admin() {
+                code = win::run_limited(&winget_path()?, &args).unwrap_or(code);
+            }
             winget_result(code).map(|s| (s, None))
         }
         Source::App { repo, exe, dir, setup } => {
@@ -812,7 +820,7 @@ impl Engine {
 
     pub fn work_now(&self, list: Vec<Item>, folder: &Path) {
         // First what needs rights: the question comes while the user is still here.
-        let (admin, rest): (Vec<Item>, Vec<Item>) = list.into_iter().partition(|i| i.admin && !win::is_admin());
+        let (admin, rest): (Vec<Item>, Vec<Item>) = list.into_iter().partition(|i| i.admin && (!win::is_admin() || plain_helper()));
         if !admin.is_empty() {
             self.with_rights(&admin.iter().map(|i| i.key.clone()).collect::<Vec<_>>(), None);
         }
@@ -945,7 +953,7 @@ impl Engine {
         for k in &now {
             carry::backup(k, &old)?;
         }
-        let (admin, plain): (Vec<Kept>, Vec<Kept>) = now.into_iter().partition(|k| carry::place(&k.key).is_some_and(|p| p.admin) && !win::is_admin());
+        let (admin, plain): (Vec<Kept>, Vec<Kept>) = now.into_iter().partition(|k| carry::place(&k.key).is_some_and(|p| p.admin) && (!win::is_admin() || plain_helper()));
         let mut bad: Vec<(Kept, String)> = plain.iter().filter_map(|k| carry::restore(k).err().map(|e| (k.clone(), e))).collect();
         let mut good: Vec<Kept> = plain.into_iter().filter(|k| bad.iter().all(|b| b.0.key != k.key)).collect();
         if !admin.is_empty() {
@@ -1024,22 +1032,26 @@ impl Engine {
     pub fn update_me(&self, then: impl FnOnce() + Send + 'static) {
         let me = self.clone();
         std::thread::spawn(move || {
-            let r = (|| -> Res<()> {
-                let r = release(ME)?;
-                let a = r.asset("hlrn_center.exe")?;
-                let exe = std::env::current_exe().map_err(err)?;
-                let new = exe.with_extension("new");
-                fetch(&a.url, &new, &a.check(), &mut |_, _| true)?;
-                place(&new, &exe)?;
-                win::open(&exe);
-                Ok(())
-            })();
-            match r {
-                Ok(()) => then(),
+            match update_now() {
+                Ok((_, exe)) => {
+                    win::open(exe);
+                    then();
+                }
                 Err(e) => me.publish(|s| s.trouble = Some(format!("Не обновиться: {e}"))),
             }
         });
     }
+}
+
+/// Puts the latest release in the place of this very file. Returns its version and path.
+pub fn update_now() -> Res<(String, PathBuf)> {
+    let r = release(ME)?;
+    let a = r.asset("hlrn_center.exe")?;
+    let exe = std::env::current_exe().map_err(err)?;
+    let new = exe.with_extension("new");
+    fetch(&a.url, &new, &a.check(), &mut |_, _| true)?;
+    place(&new, &exe)?;
+    Ok((r.tag, exe))
 }
 
 /// Passes a step on only when it is worth drawing: a file has thousands of them.

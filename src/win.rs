@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Networking::WinHttp::*;
+use windows::Win32::Security::AppLocker::*;
+use windows::Win32::Security::SAFER_LEVEL_HANDLE;
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, GetFileVersionInfoSizeW, GetFileVersionInfoW, PIPE_ACCESS_INBOUND, ReadFile, VS_FIXEDFILEINFO, VerQueryValueW};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IPersistFile};
 use windows::Win32::System::Pipes::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateProcessAsUserW, GetExitCodeProcess, INFINITE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Shell::{IShellLinkW, IsUserAnAdmin, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW, SW_SHOWNORMAL};
@@ -225,6 +227,33 @@ pub fn run(exe: &Path, args: &[&str], env: &[(&str, &Path)]) -> Res<(u32, String
     c.args(args).envs(env.iter().copied()).env_remove("PSModulePath").creation_flags(NO_WINDOW).stdin(Stdio::null());
     let o = c.output().map_err(err)?;
     Ok((o.status.code().unwrap_or(-1) as u32, String::from_utf8_lossy(&o.stdout).into_owned()))
+}
+
+/// Runs a console tool as an ordinary user even when this program is an administrator, which is always so
+/// with UAC switched off. Returns its exit code.
+pub fn run_limited(exe: &Path, args: &[&str]) -> Res<u32> {
+    // The arguments are our own words and winget ids, there is nothing to escape in them.
+    let mut line: Vec<u16> = format!("\"{}\" {}", exe.display(), args.join(" ")).encode_utf16().chain([0]).collect();
+    unsafe {
+        let mut level = SAFER_LEVEL_HANDLE::default();
+        SaferCreateLevel(SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &mut level, None).map_err(err)?;
+        let mut token = HANDLE::default();
+        let made = SaferComputeTokenFromLevel(level, None, &mut token, SAFER_COMPUTE_TOKEN_FROM_LEVEL_FLAGS(0), None);
+        _ = SaferCloseLevel(level);
+        made.map_err(err)?;
+        let start = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+        let mut p = PROCESS_INFORMATION::default();
+        let started = CreateProcessAsUserW(Some(token), PCWSTR::null(), Some(PWSTR(line.as_mut_ptr())), None, None, false, PROCESS_CREATION_FLAGS(NO_WINDOW), None, PCWSTR::null(), &start, &mut p);
+        _ = CloseHandle(token);
+        started.map_err(err)?;
+        WaitForSingleObject(p.hProcess, INFINITE);
+        let mut code = 0;
+        let got = GetExitCodeProcess(p.hProcess, &mut code);
+        _ = CloseHandle(p.hThread);
+        _ = CloseHandle(p.hProcess);
+        got.map_err(err)?;
+        Ok(code)
+    }
 }
 
 pub fn system(name: &str) -> PathBuf {
@@ -503,6 +532,16 @@ mod tests {
         }
         assert!(unbase64("abc").is_none() && unbase64("a===").is_none() && unbase64("ab!d").is_none());
         assert_eq!((base64(b"a"), base64(b"ab"), base64(b"abc")), ("YQ==".into(), "YWI=".into(), "YWJj".into()));
+    }
+
+    #[test]
+    fn rights_are_dropped() {
+        // Only an administrator gets an answer to this question.
+        let (fsutil, ask) = (system("fsutil.exe"), ["dirty", "query", "C:"]);
+        let full = run(&fsutil, &ask, &[]).unwrap().0;
+        assert_eq!(full == 0, is_admin());
+        assert_ne!(run_limited(&fsutil, &ask).unwrap(), 0);
+        assert_eq!(run_limited(&system("cmd.exe"), &["/c", "exit", "7"]).unwrap(), 7);
     }
 
     #[test]
