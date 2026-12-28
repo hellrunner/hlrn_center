@@ -3,6 +3,7 @@ mod carry;
 mod catalog;
 mod demo;
 mod engine;
+mod look;
 mod store;
 mod theme;
 mod ui;
@@ -19,11 +20,13 @@ fn main() -> eframe::Result {
         ["--demo", "work"] => (true, ui::Page::Work),
         ["--demo", "own"] => (true, ui::Page::List(Some(catalog::Group::Own))),
         ["--demo", "search"] => (true, ui::Page::Search),
+        ["--demo", "here"] => (true, ui::Page::Here),
         ["--demo", "settings"] => (true, ui::Page::Settings),
         // For checks: what the program sees, without a window.
         ["--list"] => {
             let e = engine::Engine { shared: Arc::default(), dir: store::data_dir(), wake: Arc::new(|| {}) };
             let own = e.dir.as_deref().map(|d| store::load(d, "own.json")).unwrap_or_default();
+            e.shared.state().facts.home = e.dir.as_deref().map(store::Settings::load).unwrap_or_default().home;
             e.shared.state().set_own(own);
             e.check_now();
             let s = e.shared.state();
@@ -31,6 +34,12 @@ fn main() -> eframe::Result {
             for i in &s.items {
                 let x = &s.status[&i.key];
                 println!("{:32} installed {:24} latest {:18} {}", i.key, format!("{:?}", x.installed), format!("{:?}", x.latest), if x.update { "UPDATE" } else { "" });
+            }
+            for (k, c) in &s.facts.copies {
+                println!("{k}: {} {:?}, shortcut: {}", c.path.display(), c.version, c.link);
+            }
+            for h in engine::others(&s) {
+                println!("also here: {} {} {:?}", h.name, h.version, h.id);
             }
             return Ok(());
         }
@@ -81,8 +90,9 @@ fn main() -> eframe::Result {
             let e = engine::Engine { shared: Arc::default(), dir: store::data_dir(), wake: Arc::new(|| {}) };
             let own = e.dir.as_deref().map(|d| store::load(d, "own.json")).unwrap_or_default();
             e.shared.state().set_own(own);
-            let folder = e.dir.as_deref().map(store::Settings::load).unwrap_or_default().folder;
-            e.shared.state().facts.records = e.dir.as_deref().map(|d| store::load(d, "installed.json")).unwrap_or_default();
+            let store::Settings { folder, home, .. } = e.dir.as_deref().map(store::Settings::load).unwrap_or_default();
+            e.shared.state().facts.home = home;
+            e.look();
             let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
             let list = e.queue(&keys);
             e.work_now(list, &folder);
@@ -92,7 +102,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         _ => {
-            println!("--list | --install <program>... | --update | --search <name> | --save <file> | --restore <file> | --get <program> <folder> | --no-focus | --demo [work|own|search|settings]");
+            println!("--list | --install <program>... | --update | --search <name> | --save <file> | --restore <file> | --get <program> <folder> | --no-focus | --demo [work|own|here|search|settings]");
             return Ok(());
         }
     };

@@ -1,6 +1,7 @@
 //! Settings, the user's own links and what was installed: three small files.
 use crate::carry::Kept;
 use crate::catalog::{Own, parse};
+use crate::look::default_home;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,8 @@ pub struct Settings {
     pub texture: bool,
     /// Where files from own links go.
     pub folder: PathBuf,
+    /// Where portable programs go and where they are looked for.
+    pub home: PathBuf,
     /// Programs that "update all" leaves alone, by `Item::key`.
     pub held: BTreeSet<String>,
     /// Put settings of programs into the saved list.
@@ -22,7 +25,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-        Self { opacity: 85, texture: true, folder: home.join(r"Downloads\hlrn_center"), held: BTreeSet::new(), carry: true }
+        Self { opacity: 85, texture: true, folder: home.join(r"Downloads\hlrn_center"), home: default_home(), held: BTreeSet::new(), carry: true }
     }
 }
 
@@ -31,6 +34,12 @@ impl Default for Settings {
 pub struct Record {
     pub version: String,
     pub path: PathBuf,
+    /// Of the exe, to notice that somebody has replaced it. Only for programs of one exe.
+    #[serde(default)]
+    pub sha256: String,
+    /// The user had it before and put it there, so it is updated but never removed.
+    #[serde(default)]
+    pub found: bool,
 }
 pub type Records = BTreeMap<String, Record>;
 
@@ -42,6 +51,8 @@ pub struct Set {
     pub own: Vec<Own>,
     pub held: BTreeSet<String>,
     pub settings: Vec<Kept>,
+    /// The folder for portable programs, when it is not the usual one.
+    pub home: Option<PathBuf>,
 }
 
 /// A `data` folder next to the exe makes the program portable.
@@ -68,7 +79,8 @@ impl Settings {
     pub fn load(dir: &Path) -> Self {
         let s: Self = load(dir, "settings.json");
         let folder = if s.folder.is_absolute() { s.folder } else { Self::default().folder };
-        Self { opacity: s.opacity.clamp(30, 100), folder, ..s }
+        let home = if s.home.is_absolute() { s.home } else { default_home() };
+        Self { opacity: s.opacity.clamp(30, 100), folder, home, ..s }
     }
 }
 
@@ -79,6 +91,7 @@ pub fn read_set(file: &Path) -> Result<Set, String> {
 
 pub fn parse_set(b: &[u8]) -> Result<Set, String> {
     let mut s: Set = serde_json::from_slice(b).map_err(|_| "Это не список программ hlrn_center".to_string())?;
+    s.home = s.home.filter(|h| h.is_absolute());
     s.own.retain(|o| !o.name.trim().is_empty() && parse(&o.link).is_ok());
     if s.own.is_empty() && s.chosen.is_empty() && s.settings.is_empty() { Err("В файле нет программ".into()) } else { Ok(s) }
 }
@@ -91,7 +104,7 @@ mod tests {
     fn files() {
         let dir = std::env::temp_dir().join(format!("hlrn-center-store-{}", std::process::id()));
         assert_eq!(Settings::load(&dir), Settings::default());
-        let s = Settings { opacity: 50, texture: false, folder: r"D:\x".into(), held: ["a".to_string()].into(), carry: false };
+        let s = Settings { opacity: 50, texture: false, folder: r"D:\x".into(), home: r"D:\y".into(), held: ["a".to_string()].into(), carry: false };
         save(&dir, "settings.json", &s).unwrap();
         assert_eq!(Settings::load(&dir), s);
         std::fs::write(dir.join("settings.json"), r#"{"opacity": 1, "folder": "x"}"#).unwrap();

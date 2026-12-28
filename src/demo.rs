@@ -1,7 +1,7 @@
 //! Made-up state for `--demo`: for screenshots and for a safe look around. Nothing is installed.
 use crate::catalog::Own;
-use crate::engine::{Found, Job, Search, State, Winget};
-use crate::store::Record;
+use crate::engine::{Found, Here, Job, Search, State, Winget};
+use crate::look::Copy;
 use crate::win::Installed;
 
 pub fn fill(s: &mut State) {
@@ -15,7 +15,19 @@ pub fn fill(s: &mut State) {
     for (k, v) in [("hlrn_autostart", "v1.3.0"), ("hlrn_bluetooth", "v0.8.0"), ("hlrn_disk", "v0.1.0"), ("hlrn_ps5_gamepad", "v0.8.0-beta"), ("capacities", "1.75.3"), ("7zip.7zip", "26.06")] {
         s.facts.latest.insert(k.into(), v.into());
     }
-    s.facts.records.insert("hlrn_bluetooth".into(), Record { version: "v0.8.0".into(), path: std::env::current_exe().unwrap_or_default() });
+    s.facts.home = r"D:\Программы".into();
+    let copy = |path: &str, version: &str| Copy { path: path.into(), version: version.into(), link: true, ..Default::default() };
+    s.facts.copies.insert("hlrn_bluetooth".into(), copy(r"D:\Программы\HLRN\bluetooth\hlrn_bluetooth.exe", "v0.8.0"));
+    let here = |name: &str, version: &str, latest: Option<&str>, id: Option<&str>| Here { name: name.into(), version: version.into(), latest: latest.map(Into::into), id: id.map(Into::into) };
+    s.facts.here = vec![
+        here("Audacity 3.7.5", "3.7.5", None, Some("Audacity.Audacity")),
+        here("Git", "2.56.0", Some("2.56.1"), Some("Git.Git")),
+        here("Notepad++ (64-bit x64)", "8.9.6", None, Some("Notepad++.Notepad++")),
+        here("OBS Studio", "32.1.0", Some("32.1.2"), Some("OBSProject.OBSStudio")),
+        here("Python 3.12.10 (64-bit)", "3.12.10", None, Some("Python.Python.3.12")),
+        here("Драйвер принтера", "4.2", None, None),
+        here("Программа для сканера", "1.5", None, None),
+    ];
     s.facts.notes.insert("hlrn_autostart".into(), "Новая вкладка \"Сон\": кто будил компьютер, кто не даёт ему уснуть прямо сейчас и кому можно запретить его будить.".into());
     s.winget = Winget::Ready;
     s.judge();

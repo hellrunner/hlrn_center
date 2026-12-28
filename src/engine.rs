@@ -1,6 +1,7 @@
 //! Finds out what is installed, what is newer, and installs it.
 use crate::carry::{self, Kept};
 use crate::catalog::{Group, Item, Own, Source, builtin, newer};
+use crate::look::{self, Copy, default_home, shortcut};
 use crate::store::{self, Record, Records, Set};
 use crate::win::{self, Installed, Res, STOPPED, Said, err};
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,10 @@ pub struct Status {
     pub exe: Option<PathBuf>,
     /// Put here by this program, so it may remove it too.
     pub mine: bool,
+    /// A portable copy the user keeps in a place of their own.
+    pub found: bool,
+    /// A portable program without a place in the Start menu.
+    pub no_link: bool,
     /// There is something newer and the user wants it.
     pub update: bool,
     /// The user has asked to leave this version alone.
@@ -65,6 +70,28 @@ pub struct Facts {
     pub held: BTreeSet<String>,
     /// `Item::key` to what its author says about the latest version.
     pub notes: HashMap<String, String>,
+    /// Portable programs by `Item::key`.
+    pub copies: HashMap<String, Copy>,
+    /// The folder for portable programs; empty: the usual one.
+    pub home: PathBuf,
+    /// Everything winget sees on this computer, without parts of Windows and games of Steam.
+    pub here: Vec<Here>,
+}
+
+impl Facts {
+    fn home(&self) -> PathBuf {
+        if self.home.as_os_str().is_empty() { default_home() } else { self.home.clone() }
+    }
+}
+
+/// A program installed on this computer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Here {
+    pub name: String,
+    pub version: String,
+    pub latest: Option<String>,
+    /// None: winget cannot install it.
+    pub id: Option<String>,
 }
 
 /// One answer of a winget search.
@@ -135,14 +162,6 @@ impl Shared {
     }
 }
 
-fn programs(dir: &str) -> PathBuf {
-    win::env_dir("LOCALAPPDATA").unwrap_or_default().join("Programs").join(dir)
-}
-
-fn shortcut(name: &str) -> Res<PathBuf> {
-    Ok(win::env_dir("APPDATA")?.join(r"Microsoft\Windows\Start Menu\Programs").join(format!("{name}.lnk")))
-}
-
 fn registered<'a>(apps: &'a [Installed], reg: &str) -> Option<&'a Installed> {
     if reg.is_empty() {
         return None;
@@ -158,7 +177,8 @@ fn judge(i: &Item, f: &Facts) -> Status {
     if let Some(a) = registered(&f.apps, i.reg) {
         (s.installed, s.exe) = (Some(a.version.clone()), a.exe.clone());
     }
-    if let Some(r) = f.records.get(&i.key).filter(|r| r.path.exists()) {
+    let portable = matches!(i.source, Source::App { setup: false, .. });
+    if let Some(r) = f.records.get(&i.key).filter(|r| !portable && r.path.exists()) {
         s.mine = true;
         s.exe = Some(r.path.clone());
         s.installed.get_or_insert(r.version.clone());
@@ -170,10 +190,19 @@ fn judge(i: &Item, f: &Facts) -> Status {
                 s.latest = next.clone().or(s.latest);
             }
         }
-        Source::App { exe, dir, .. } if s.installed.is_none() => {
-            let file = programs(dir).join(exe);
+        Source::App { exe, dir, setup: true, .. } if s.installed.is_none() => {
+            let file = default_home().join(dir).join(exe);
             if file.exists() {
                 (s.installed, s.exe) = (Some(win::file_version(&file).unwrap_or_default()), Some(file));
+            }
+        }
+        Source::App { exe, dir, setup: false, .. } => {
+            if let Some(c) = f.copies.get(&i.key) {
+                // After a new Windows there are no records, but the place tells who has put it there.
+                let ours = dir.starts_with("HLRN") && [f.home(), default_home()].iter().any(|h| h.join(dir).join(exe) == c.path);
+                s.mine = ours || f.records.get(&i.key).is_some_and(|r| r.path == c.path && !r.found);
+                (s.found, s.no_link) = (!s.mine, !c.link);
+                (s.installed, s.exe) = (Some(c.version.clone()), Some(c.path.clone()));
             }
         }
         _ => {}
@@ -239,20 +268,60 @@ fn listed(text: &str, ids: &[String]) -> HashMap<String, (String, Option<String>
     found
 }
 
-/// The answers of `winget search`, cut by the places where the words of the header begin.
+/// The answers of `winget search`.
 fn found(text: &str) -> Vec<Found> {
+    let row = |r: Vec<String>| Some(Found { name: r[0].clone(), id: r[1].clone(), version: r.get(2)?.clone() });
+    table(text, 3).into_iter().filter_map(row).filter(|f| !f.name.is_empty() && is_id(&f.id)).collect()
+}
+
+fn is_id(id: &str) -> bool {
+    crate::catalog::parse(id) == Ok(Source::Winget(id.into()))
+}
+
+/// What `winget list` shows, without parts of Windows, shared libraries and games of Steam.
+fn here(text: &str) -> Vec<Here> {
+    const PARTS: [&str; 9] = ["microsoft.appinstaller", "microsoft.dotnet", "microsoft.edge", "microsoft.ui.xaml", "microsoft.vclibs", "microsoft.vcredist", "microsoft.windowsappruntime", "microsoft.onedrive", "python.launcher"];
+    let mut v: Vec<Here> = vec![];
+    for r in table(text, 4) {
+        let (name, id, source) = (&r[0], &r[1], r.last().unwrap());
+        let low = id.to_lowercase();
+        if name.is_empty() || r[2].is_empty() || PARTS.iter().any(|p| low.starts_with(p)) || low.starts_with(r"msix\") || low.contains(r"\steam app ") || low.ends_with(".sdb") || low.ends_with(".driver") {
+            continue;
+        }
+        let version = r[2].trim_start_matches(['<', '>', ' ']).to_string();
+        let latest = (r.len() > 4 && !r[3].is_empty()).then(|| r[3].clone());
+        let h = Here { name: name.clone(), version, latest, id: (source == "winget" && is_id(id)).then(|| id.clone()) };
+        if v.iter().all(|x| x.name != h.name && (h.id.is_none() || x.id != h.id)) {
+            v.push(h);
+        }
+    }
+    v.sort_by_cached_key(|h| h.name.to_lowercase());
+    v
+}
+
+/// What is on this computer and not in the list of programs yet.
+pub fn others(s: &State) -> Vec<Here> {
+    let known: BTreeSet<String> = s.items.iter().filter_map(|i| if let Source::Winget(id) = &i.source { Some(id.to_lowercase()) } else { None }).collect();
+    let listed = |h: &Here| {
+        let as_app = [Installed { name: h.name.clone(), version: String::new(), exe: None }];
+        h.id.as_ref().is_some_and(|id| known.contains(&id.to_lowercase())) || h.name == "hlrn_center" || s.items.iter().any(|i| registered(&as_app, i.reg).is_some() || i.group == Group::Own && i.name == h.name)
+    };
+    s.facts.here.iter().filter(|h| !listed(h)).cloned().collect()
+}
+
+/// Rows of a winget table, cut by the places where the words of its header begin.
+fn table(text: &str, least: usize) -> Vec<Vec<String>> {
     let lines: Vec<Vec<char>> = text.lines().map(|l| widen(l.rsplit('\r').find(|p| !p.trim().is_empty()).unwrap_or(""))).collect();
     let Some(n) = lines.iter().position(|l| l.len() > 10 && l.iter().all(|c| *c == '-')) else { return vec![] };
     let Some(head) = n.checked_sub(1).map(|n| &lines[n]) else { return vec![] };
     let starts: Vec<usize> = (0..head.len()).filter(|i| head[*i] != ' ' && (*i == 0 || head[i - 1] == ' ')).chain([usize::MAX]).collect();
-    if starts.len() < 4 {
+    if starts.len() < least + 1 {
         return vec![];
     }
     let cell = |l: &[char], i: usize| -> String { l[starts[i].min(l.len())..starts[i + 1].min(l.len())].iter().filter(|c| **c != '\0').collect::<String>().trim().to_string() };
     lines[n + 1..]
         .iter()
-        .map(|l| Found { name: cell(l, 0), id: cell(l, 1), version: cell(l, 2) })
-        .filter(|f| !f.name.is_empty() && crate::catalog::parse(&f.id) == Ok(Source::Winget(f.id.clone())))
+        .map(|l| (0..starts.len() - 1).map(|i| cell(l, i)).collect())
         .collect()
 }
 
@@ -325,6 +394,9 @@ struct Release {
     tag: String,
     notes: String,
     assets: Vec<Asset>,
+    /// Files of all recent releases: checksum to tag. Tells the version of a file that does not say it.
+    #[serde(default)]
+    known: HashMap<String, String>,
 }
 
 impl Release {
@@ -341,7 +413,11 @@ fn pick_release(json: &str) -> Res<Release> {
     let r = ready().find(|r| !is(r, "prerelease")).or(ready().next()).ok_or("Релизов пока нет")?;
     let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
     let assets = r["assets"].as_array().into_iter().flatten();
+    let sum = |a: &serde_json::Value| a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_lowercase);
+    // Backwards: the same file in two releases gets the newer tag.
+    let known = all.iter().rev().flat_map(|r| r["assets"].as_array().into_iter().flatten().filter_map(|a| Some((sum(a)?, text(&r["tag_name"]))))).collect();
     Ok(Release {
+        known,
         tag: text(&r["tag_name"]),
         notes: plain(&text(&r["body"])),
         assets: assets.map(|a| Asset { name: text(&a["name"]), url: text(&a["browser_download_url"]), sha256: a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_string) }).collect(),
@@ -374,10 +450,11 @@ fn release(repo: &str) -> Res<Release> {
     const OLD: u64 = 3 * 24 * 3600;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let kept = |age: u64| CACHE.lock().unwrap_or_else(|e| e.into_inner()).0.get(repo).filter(|(at, _)| now.abs_diff(*at) < age).map(|(_, r)| r.clone());
-    if let Some(r) = kept(FRESH) {
+    // An older version of this program has kept its answers without checksums.
+    if let Some(r) = kept(FRESH).filter(|r| !r.known.is_empty() || r.assets.iter().all(|a| a.sha256.is_none())) {
         return Ok(r);
     }
-    match win::text(&format!("https://api.github.com/repos/{repo}/releases?per_page=5")) {
+    match win::text(&format!("https://api.github.com/repos/{repo}/releases?per_page=30")) {
         Ok(json) => {
             let r = pick_release(&json)?;
             let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -390,6 +467,11 @@ fn release(repo: &str) -> Res<Release> {
         Err(e) if e.starts_with("404") => Err("Репозиторий закрыт или удалён".into()),
         Err(e) => kept(OLD).ok_or(e),
     }
+}
+
+/// The version of a file by its checksum, out of the answers GitHub has already given.
+fn known_tag(repo: &str, sha256: &str) -> Option<String> {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).0.get(repo)?.1.known.get(sha256).cloned()
 }
 
 /// The file of a release that suits 64-bit Windows best.
@@ -575,7 +657,18 @@ fn official(url: &str, to: &Path, check: &Check, signer: &str, tell: &mut Tell) 
     }
 }
 
-fn install(i: &Item, folder: &Path, tell: &mut Tell) -> Res<(String, Option<Record>)> {
+/// Where files go.
+#[derive(Default)]
+struct Spot {
+    /// For files from own links.
+    folder: PathBuf,
+    /// For portable programs.
+    home: PathBuf,
+    /// The portable copy that is here already, and whether this program has put it there.
+    copy: Option<(PathBuf, bool)>,
+}
+
+fn install(i: &Item, spot: &Spot, tell: &mut Tell) -> Res<(String, Option<Record>)> {
     let done = |s: &str| Ok((s.to_string(), None));
     match &i.source {
         Source::Winget(id) => {
@@ -591,8 +684,12 @@ fn install(i: &Item, folder: &Path, tell: &mut Tell) -> Res<(String, Option<Reco
         Source::App { repo, exe, dir, setup } => {
             let r = release(repo)?;
             let a = r.asset(exe)?;
-            let target = programs(dir).join(exe);
-            let record = Some(Record { version: r.tag.clone(), path: target.clone() });
+            // A copy is updated where it lies, so that there is never a second one.
+            let (target, found) = match &spot.copy {
+                Some((path, mine)) if !setup => (path.clone(), !mine),
+                _ if *setup => (default_home().join(dir).join(exe), false),
+                _ => (spot.home.join(dir).join(exe), false),
+            };
             let mut step = |d, t| loading(tell, d, t);
             if *setup {
                 let temp = Temp::new()?;
@@ -600,13 +697,17 @@ fn install(i: &Item, folder: &Path, tell: &mut Tell) -> Res<(String, Option<Reco
                 fetch(&a.url, &file, &a.check(), &mut step)?;
                 tell(Job::Installing);
                 let (code, out) = win::run(&file, &["--install"], &[])?;
-                return if code == 0 { Ok(("Готово".into(), record)) } else { Err(out.trim().trim_start_matches("error: ").to_string()) };
+                let record = Record { version: r.tag, path: target, ..Default::default() };
+                return if code == 0 { Ok(("Готово".into(), Some(record))) } else { Err(out.trim().trim_start_matches("error: ").to_string()) };
             }
             let new = target.with_extension("new");
-            fetch(&a.url, &new, &a.check(), &mut step)?;
+            let sha256 = fetch(&a.url, &new, &a.check(), &mut step)?.sha256;
             tell(Job::Installing);
             let running = place(&new, &target)?;
-            win::make_shortcut(&shortcut(&i.name)?, &target)?;
+            if !found {
+                win::make_shortcut(&shortcut(&i.name)?, &target)?;
+            }
+            let record = Some(Record { version: r.tag, path: target, sha256, found });
             Ok((if running { "Готово. Перезапусти программу, чтобы открылась новая версия".into() } else { "Готово".into() }, record))
         }
         Source::Yml { base, args, signer } => {
@@ -627,9 +728,9 @@ fn install(i: &Item, folder: &Path, tell: &mut Tell) -> Res<(String, Option<Reco
         Source::Repo(repo) => {
             let r = release(repo)?;
             let a = for_windows(&r.assets).ok_or("В последнем релизе нет файла для Windows")?;
-            keep(i, &a.url, &a.check(), &r.tag, folder, tell)
+            keep(i, &a.url, &a.check(), &r.tag, &spot.folder, tell)
         }
-        Source::File(url) => keep(i, url, &Check::None, "", folder, tell),
+        Source::File(url) => keep(i, url, &Check::None, "", &spot.folder, tell),
     }
 }
 
@@ -654,7 +755,7 @@ fn keep(i: &Item, url: &str, check: &Check, version: &str, folder: &Path, tell: 
     let got = fetch(url, &first, check, &mut |d, t| loading(tell, d, t))?;
     tell(Job::Installing);
     let name = got.name.map_or_else(|| win::url_name(url), |n| win::file_name(&n));
-    let record = |path: PathBuf| Some(Record { version: version.into(), path });
+    let record = |path: PathBuf| Some(Record { version: version.into(), path, ..Default::default() });
     let file = vacant(folder, &name);
     std::fs::rename(&first, &file).map_err(err)?;
     if is_archive(&name) {
@@ -732,10 +833,21 @@ impl Engine {
         });
     }
 
-    pub fn check_now(&self) {
+    /// Finds what is installed, without winget and sites.
+    pub fn look(&self) {
         let records: Records = self.dir.as_deref().map(|d| store::load(d, "installed.json")).unwrap_or_default();
         let apps = win::installed();
-        self.publish(|s| (s.facts.apps, s.facts.records) = (apps, records));
+        self.publish(|s| (s.facts.apps, s.facts.records) = (apps, records.clone()));
+        let (items, home) = {
+            let s = self.shared.state();
+            (s.items.clone(), s.facts.home())
+        };
+        let copies = look::copies(&items, &records, &home);
+        self.publish(|s| s.facts.copies = copies);
+    }
+
+    pub fn check_now(&self) {
+        self.look();
         let items = self.shared.state().items.clone();
         std::thread::scope(|t| {
             t.spawn(|| self.ask_winget(&items));
@@ -746,6 +858,12 @@ impl Engine {
                         Ok(Some((v, notes))) => self.publish(|s| {
                             s.facts.latest.insert(i.key.clone(), v);
                             s.facts.notes.insert(i.key.clone(), notes);
+                            if let Source::App { repo, .. } = i.source
+                                && let Some(c) = s.facts.copies.get_mut(&i.key)
+                                && let Some(tag) = known_tag(repo, &c.sha256)
+                            {
+                                c.version = tag;
+                            }
                         }),
                         Ok(None) => {}
                         Err(e) => trouble.entry(e).or_default().push(i.name.clone()),
@@ -765,8 +883,8 @@ impl Engine {
             self.publish(|s| s.winget = Winget::Missing);
             return;
         };
-        let found = listed(&text, &all);
-        self.publish(|s| (s.winget, s.facts.winget) = (Winget::Ready, found));
+        let (found, here) = (listed(&text, &all), here(&text));
+        self.publish(|s| (s.winget, s.facts.winget, s.facts.here) = (Winget::Ready, found, here));
         // Installed in another way, so winget does not compare the versions itself.
         let lost: Vec<_> = {
             let s = self.shared.state();
@@ -834,8 +952,13 @@ impl Engine {
                 (self.wake)();
                 !self.shared.stop.load(Relaxed)
             });
+            let spot = {
+                let s = self.shared.state();
+                let copy = s.status.get(&i.key).and_then(|x| Some((x.exe.clone()?, x.mine)));
+                Spot { folder: folder.into(), home: s.facts.home(), copy }
+            };
             // A crash inside must not leave the window waiting forever.
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install(&i, folder, &mut tell))).unwrap_or(Err("Внутренняя ошибка программы".into()));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install(&i, &spot, &mut tell))).unwrap_or(Err("Внутренняя ошибка программы".into()));
             self.finish(&i, r);
         }
     }
@@ -899,7 +1022,7 @@ impl Engine {
     pub fn fetch_set(&self, url: String) {
         let me = self.clone();
         std::thread::spawn(move || {
-            let r = win::text(&set_url(&url)).and_then(|t| store::parse_set(t.as_bytes())).map(|s| Set { settings: vec![], ..s });
+            let r = win::text(&set_url(&url)).and_then(|t| store::parse_set(t.as_bytes())).map(|s| Set { settings: vec![], home: None, ..s });
             me.publish(|s| s.incoming = Some(r));
         });
     }
@@ -986,6 +1109,10 @@ impl Engine {
             let job = match r {
                 Ok((text, record)) => {
                     if let Some(r) = record {
+                        if matches!(i.source, Source::App { setup: false, .. }) {
+                            let link = shortcut(&i.name).is_ok_and(|l| l.exists());
+                            s.facts.copies.insert(i.key.clone(), Copy { path: r.path.clone(), version: r.version.clone(), sha256: r.sha256.clone(), link });
+                        }
                         s.facts.records.insert(i.key.clone(), r);
                     }
                     Some(Job::Done(text))
@@ -1010,11 +1137,11 @@ impl Engine {
     /// Removes a single-exe program this one has installed. Its own settings stay.
     pub fn remove(&self, i: &Item) -> Res<()> {
         let Source::App { exe, dir, setup, .. } = &i.source else { return Ok(()) };
-        let file = programs(dir).join(exe);
         if *setup {
-            win::open_with(&file, "--uninstall");
+            win::open_with(default_home().join(dir).join(exe), "--uninstall");
             return Ok(());
         }
+        let Some(file) = self.shared.state().status.get(&i.key).filter(|x| x.mine).and_then(|x| x.exe.clone()) else { return Ok(()) };
         std::fs::remove_file(&file).map_err(|_| "Не удалить: программа открыта. Закрой её и повтори".to_string())?;
         let _ = std::fs::remove_file(shortcut(&i.name)?);
         sweep(file.parent().unwrap(), exe);
@@ -1022,9 +1149,18 @@ impl Engine {
         let _ = std::fs::remove_dir(file.parent().unwrap());
         self.publish(|s| {
             s.facts.records.remove(&i.key);
+            s.facts.copies.remove(&i.key);
             s.jobs.remove(&i.key);
             self.save_records(&s.facts.records);
         });
+        Ok(())
+    }
+
+    /// Adds a portable program to the Start menu.
+    pub fn link(&self, i: &Item) -> Res<()> {
+        let Some(exe) = self.shared.state().status.get(&i.key).and_then(|x| x.exe.clone()) else { return Ok(()) };
+        win::make_shortcut(&shortcut(&i.name)?, &exe)?;
+        self.publish(|s| s.facts.copies.get_mut(&i.key).into_iter().for_each(|c| c.link = true));
         Ok(())
     }
 
@@ -1084,7 +1220,7 @@ pub fn helper(pipe: &str, restore: &str, keys: &[&str]) -> Res<()> {
     let mut out = win::call_back(pipe)?;
     let mut say = |key: &str, j: Job| serde_json::to_string(&(key, j)).is_ok_and(|l| out.write_all(format!("{l}\n").as_bytes()).is_ok());
     for i in builtin().iter().filter(|i| i.admin && keys.contains(&i.key.as_str())) {
-        let r = install(i, Path::new(""), &mut steps(|j| say(&i.key, j)));
+        let r = install(i, &Spot::default(), &mut steps(|j| say(&i.key, j)));
         // Nobody listens any more: the user has pressed "stop" or closed the window.
         if !say(&i.key, r.map_or_else(Job::Failed, |r| Job::Done(r.0))) {
             return Ok(());
@@ -1100,8 +1236,8 @@ pub fn helper(pipe: &str, restore: &str, keys: &[&str]) -> Res<()> {
 }
 
 /// Copies this program to a permanent place and adds it to the Start menu.
-pub fn settle() -> Res<()> {
-    let target = programs(r"HLRN\center").join("hlrn_center.exe");
+pub fn settle(home: &Path) -> Res<()> {
+    let target = home.join(r"HLRN\center").join("hlrn_center.exe");
     let now = std::env::current_exe().map_err(err)?;
     if !now.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()) {
         std::fs::create_dir_all(target.parent().unwrap()).map_err(err)?;
@@ -1113,13 +1249,17 @@ pub fn settle() -> Res<()> {
 }
 
 /// Folders where old copies may be left.
-pub fn sweep_all() {
+pub fn sweep_all(home: &Path, records: &Records) {
     for i in builtin() {
         if let Source::App { dir, exe, .. } = i.source {
-            sweep(&programs(dir), exe);
+            sweep(&home.join(dir), exe);
+            sweep(&default_home().join(dir), exe);
+            if let Some(d) = records.get(&i.key).and_then(|r| r.path.parent()) {
+                sweep(d, exe);
+            }
         }
     }
-    sweep(&programs(r"HLRN\center"), "hlrn_center.exe");
+    sweep(&home.join(r"HLRN\center"), "hlrn_center.exe");
     if let Some(d) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
         sweep(d, "hlrn_center.exe");
     }
@@ -1157,6 +1297,8 @@ mod tests {
         let r = pick_release(&format!(r#"[{{"tag_name":"v3","draft":true,"assets":[]}},{{"tag_name":"v2-beta","draft":false,"prerelease":true,"assets":[]}},{{"tag_name":"v1","draft":false,"prerelease":false,"assets":[{asset}]}}]"#)).unwrap();
         assert_eq!((r.tag.as_str(), r.asset("a.exe").unwrap().sha256.as_deref()), ("v1", Some("AB")));
         assert_eq!(pick_release(r#"[{"tag_name":"v2-beta","prerelease":true,"assets":[]}]"#).unwrap().tag, "v2-beta");
+        let two = format!(r#"[{{"tag_name":"v2","assets":[]}},{{"tag_name":"v1","assets":[{asset}]}}]"#);
+        assert_eq!(pick_release(&two).unwrap().known["ab"], "v1");
         assert!(pick_release("[]").is_err() && pick_release(r#"{"message":"x"}"#).is_err());
         let list = |n: &[&str]| n.iter().map(|n| Asset { name: n.to_string(), url: String::new(), sha256: None }).collect::<Vec<_>>();
         let best = |n: &[&str]| for_windows(&list(n)).map(|a| a.name.clone());
@@ -1171,6 +1313,42 @@ mod tests {
         let f = found(t);
         assert_eq!(f.iter().map(|f| (f.name.as_str(), f.id.as_str(), f.version.as_str())).collect::<Vec<_>>(), [("Яндекс Музыка", "Yandex.Music", "5.133.2"), ("微信 A", "Tencent.X", "4.0")]);
         assert!(found("No package found matching input criteria.").is_empty() && found("").is_empty());
+    }
+
+    #[test]
+    fn computer_is_listed() {
+        let t = "Name            Id                              Version  Available Source\n--------------------------------------------------------------------------\n7-Zip 26.04     7zip.7zip                       26.04    26.06     winget\nGit             Git.Git                         2.56     2.57      winget\nBrotato         ARP\\Machine\\X64\\Steam App 194   Unknown\nINCY            ARP\\Machine\\X64\\{b5e3}_is1      3.9.0\nVC Runtime      Microsoft.VCLibs.14             14.0               winget\nPicasa 3        Google.Picasa                   > 3.9              winget\nqBittorrent     ARP\\Machine\\X86\\qBittorrent     4.6.6\nAims            MSIX\\aimgr_0.20                  0.20\n2 upgrades available.\n";
+        let h = here(t);
+        assert_eq!(h.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["7-Zip 26.04", "Git", "INCY", "Picasa 3", "qBittorrent"]);
+        assert_eq!((h[1].latest.as_deref(), h[1].id.as_deref(), h[2].id.as_deref(), h[3].version.as_str()), (Some("2.57"), Some("Git.Git"), None, "3.9"));
+        let mut s = State { facts: Facts { here: h, ..Default::default() }, ..Default::default() };
+        s.set_own(vec![]);
+        assert_eq!(others(&s).iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Git", "INCY", "Picasa 3"]);
+        s.set_own(vec![Own { name: "Git".into(), link: "Git.Git".into() }, Own { name: "INCY".into(), link: "https://a.b/c.exe".into() }]);
+        assert_eq!(others(&s).len(), 1);
+        // Nothing to update: winget leaves the column out.
+        let t = "Имя   ИД        Версия  Источник\n--------------------------------\nGit   Git.Git   2.56    winget\n";
+        assert_eq!(here(t), [Here { name: "Git".into(), version: "2.56".into(), latest: None, id: Some("Git.Git".into()) }]);
+    }
+
+    #[test]
+    fn portable_verdicts() {
+        let all = builtin();
+        let i = all.iter().find(|i| i.key == "hlrn_disk").unwrap();
+        let mut f = Facts { home: r"D:\P".into(), ..Default::default() };
+        f.latest.insert(i.key.clone(), "v0.2.0".into());
+        let copy = |path: &str, version: &str| Copy { path: path.into(), version: version.into(), ..Default::default() };
+        f.copies.insert(i.key.clone(), copy(r"E:\x\hlrn_disk.exe", ""));
+        let s = judge(i, &f);
+        // Its version is not known: it may be newer, so it is not touched without a request.
+        assert!(s.found && !s.mine && !s.update && s.no_link && s.installed.as_deref() == Some(""));
+        f.copies.insert(i.key.clone(), copy(r"D:\P\HLRN\disk\hlrn_disk.exe", "v0.1.0"));
+        let s = judge(i, &f);
+        assert!(s.mine && !s.found && s.update);
+        f.copies.insert(i.key.clone(), copy(r"E:\x\hlrn_disk.exe", "v0.2.0"));
+        f.records.insert(i.key.clone(), Record { path: r"E:\x\hlrn_disk.exe".into(), found: true, ..Default::default() });
+        let s = judge(i, &f);
+        assert!(!s.mine && !s.update);
     }
 
     #[test]

@@ -32,7 +32,7 @@ impl Group {
 pub enum Source {
     /// Package id in winget, the installer built into Windows.
     Winget(String),
-    /// One exe from the latest GitHub release, kept in `%LOCALAPPDATA%\Programs\<dir>`.
+    /// One exe from the latest GitHub release, kept in `<dir>` of the folder for portable programs.
     /// `setup`: the program can install itself with `--install`.
     App { repo: &'static str, exe: &'static str, dir: &'static str, setup: bool },
     /// A folder with `latest.yml` (electron-updater) next to the installer.

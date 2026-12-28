@@ -2,7 +2,8 @@
 use crate::carry;
 use crate::catalog::{Group, Item, Own, Source, parse};
 use crate::demo;
-use crate::engine::{self, Engine, Found, Job, Search, State, Status, Winget, in_group};
+use crate::engine::{self, Engine, Found, Here, Job, Search, State, Status, Winget, in_group};
+use crate::look::default_home;
 use crate::store::{self, Set, Settings};
 use crate::theme::*;
 use crate::win;
@@ -24,6 +25,8 @@ pub enum Page {
     List(Option<Group>),
     /// Everything in the queue.
     Work,
+    /// What is installed on this computer and not in the list.
+    Here,
     Settings,
     /// Only for `--demo`: the list with a finished search.
     Search,
@@ -38,6 +41,7 @@ enum Act {
     Forget(String),
     Hold(String),
     Notes(String),
+    Link(Item),
 }
 
 pub struct App {
@@ -61,6 +65,7 @@ pub struct App {
     settings: Settings,
     saved: Settings,
     folder: String,
+    home: String,
     /// A file dialog lives in its own thread: true for saving.
     files: (mpsc::Sender<(bool, PathBuf)>, mpsc::Receiver<(bool, PathBuf)>),
     art: Art,
@@ -84,7 +89,7 @@ impl App {
         let settings = dir.as_deref().map(Settings::load).unwrap_or_default();
         let wake = ctx.clone();
         let engine = Engine { shared: Arc::default(), dir, wake: Arc::new(move || wake.request_repaint()) };
-        let settings = if demo { Settings { folder: r"D:\Загрузки".into(), ..settings } } else { settings };
+        let settings = if demo { Settings { folder: r"D:\Загрузки".into(), home: r"D:\Программы".into(), ..settings } } else { settings };
         if demo {
             let mut s = engine.shared.state();
             demo::fill(&mut s);
@@ -97,9 +102,10 @@ impl App {
                 let mut s = engine.shared.state();
                 s.pending = engine.dir.as_deref().map(|d| store::load(d, "restore.json")).unwrap_or_default();
                 s.facts.held = settings.held.clone();
+                s.facts.home = settings.home.clone();
                 s.set_own(own);
             }
-            engine::sweep_all();
+            engine::sweep_all(&settings.home, &engine.dir.as_deref().map(|d| store::load(d, "installed.json")).unwrap_or_default());
             engine.check();
         }
         Self {
@@ -116,6 +122,7 @@ impl App {
             present: if demo { vec!["MSI Afterburner", "qBittorrent", "VLC"] } else { carry::present().iter().map(|p| p.name).collect() },
             message: None,
             folder: settings.folder.display().to_string(),
+            home: settings.home.display().to_string(),
             saved: settings.clone(),
             settings,
             files: mpsc::channel(),
@@ -210,8 +217,10 @@ impl App {
             let (right, tint) = if fresh > 0 { (format!("новых: {fresh}"), AMBER) } else { (list.len().to_string(), DIM) };
             row(ui, Page::List(g), g.map_or("Все программы", Group::name), right, tint);
         }
+        ui.add_space(6.0);
+        let others = engine::others(&s).len();
+        row(ui, Page::Here, "На этом компьютере", if others > 0 { others.to_string() } else { String::new() }, DIM);
         if !s.jobs.is_empty() {
-            ui.add_space(6.0);
             let left = s.jobs.values().filter(|j| j.busy()).count();
             let failed = s.jobs.values().filter(|j| matches!(j, Job::Failed(_))).count();
             let (right, tint) = if left > 0 { (format!("осталось {left}"), AMBER) } else if failed > 0 { (format!("ошибок: {failed}"), RED) } else { ("готово".into(), GREEN) };
@@ -359,6 +368,57 @@ impl App {
         }
     }
 
+    /// Installed programs that are not in the list: one click puts them there.
+    fn here_page(&mut self, ui: &mut egui::Ui) {
+        let (list, checking, winget) = {
+            let s = self.engine.shared.state();
+            (engine::others(&s), s.checking, s.winget)
+        };
+        let dim = |ui: &mut egui::Ui, t: &str| _ = ui.add(egui::Label::new(RichText::new(t).size(13.0).color(DIM)).wrap());
+        if list.is_empty() {
+            dim(ui, if checking && winget == Winget::Unknown { "Смотрю, что установлено..." } else if winget == Winget::Ready { "Всё, что здесь установлено, уже есть в наборе." } else { "Без winget список не получить." });
+            return;
+        }
+        let (known, rest): (Vec<Here>, Vec<Here>) = list.into_iter().partition(|h| h.id.is_some());
+        let mut add: Vec<Here> = vec![];
+        if !known.is_empty() {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(format!("Добавить все: {}", known.len())).clicked() {
+                        add = known.clone();
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| dim(ui, "Установлено, но в наборе этого нет. После переустановки Windows поставится само."));
+                });
+            });
+        }
+        for h in &known {
+            if here_row(ui, h, h.id.as_deref().unwrap_or_default(), "В набор") {
+                add.push(h.clone());
+            }
+        }
+        if !rest.is_empty() {
+            dim(ui, "Этих программ нет в winget. Чтобы они попали в набор, нужна ссылка на файл.");
+        }
+        for h in &rest {
+            if here_row(ui, h, "", "Указать ссылку") {
+                self.own.name = h.name.chars().take(60).collect();
+                self.page = Page::List(Some(Group::Own));
+            }
+        }
+        if !add.is_empty() {
+            let mut own = {
+                let mut s = self.engine.shared.state();
+                for h in &add {
+                    // Known already, so there is no need to ask winget again.
+                    s.facts.winget.insert(h.id.clone().unwrap_or_default().to_lowercase(), (h.version.clone(), h.latest.clone()));
+                }
+                s.own.clone()
+            };
+            own.extend(add.iter().filter_map(|h| Some(Own { name: h.name.clone(), link: h.id.clone()? })));
+            self.save_own(own);
+        }
+    }
+
     fn programs(&mut self, ui: &mut egui::Ui) {
         let mut act = None;
         let find = if self.page == Page::Work { String::new() } else { self.find.trim().to_lowercase() };
@@ -398,6 +458,14 @@ impl App {
             }
             Some(Act::Open(p)) => _ = (!self.demo).then(|| win::open(p)),
             Some(Act::Site(u)) => win::open(u),
+            Some(Act::Link(i)) => {
+                if !self.demo {
+                    self.message = Some(match self.engine.link(&i) {
+                        Ok(()) => (format!("{} теперь есть в меню Пуск", i.name), GREEN),
+                        Err(e) => (e, RED),
+                    });
+                }
+            }
             Some(Act::Hold(k)) => {
                 if !self.settings.held.remove(&k) {
                     self.settings.held.insert(k);
@@ -459,6 +527,9 @@ impl App {
                             if s.facts.notes.get(&i.key).is_some_and(|n| !n.is_empty()) && ui.add(quiet("Что нового")).clicked() {
                                 act = Some(Act::Notes(i.key.clone()));
                             }
+                            if x.no_link && ui.add(quiet("В Пуск")).on_hover_text("Добавить ярлык в меню Пуск").clicked() {
+                                act = Some(Act::Link(i.clone()));
+                            }
                             if x.mine && matches!(i.source, Source::App { .. }) {
                                 let sure = self.sure.as_deref() == Some(&i.key);
                                 if ui.add(if sure { main_button("Точно удалить?").small() } else { quiet("Удалить") }).clicked() {
@@ -476,7 +547,11 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             ui.add(egui::Label::new(bold(i.name.as_str(), 14.5)).truncate());
-                            ui.add(egui::Label::new(RichText::new(if hover { i.from() } else { i.note.clone() }).size(12.5).color(DIM)).truncate());
+                            ui.add(egui::Label::new(RichText::new(match &x.exe {
+                                Some(p) if hover && x.found => p.display().to_string(),
+                                _ if hover => i.from(),
+                                _ => i.note.clone(),
+                            }).size(12.5).color(DIM)).truncate());
                             if long && let Some(Job::Failed(t) | Job::Done(t)) = job {
                                 ui.add(egui::Label::new(RichText::new(t).size(13.0).color(tint)).wrap());
                             }
@@ -580,15 +655,22 @@ impl App {
             small(ui, "По ссылке загружается только список программ, без настроек.");
         });
         card(ui, |ui| {
-            ui.label("Папка для файлов из своих ссылок");
-            let r = ui.add(egui::TextEdit::singleline(&mut self.folder).desired_width(ui.available_width()));
-            let p = PathBuf::from(self.folder.trim());
-            if p.is_absolute() {
-                if r.lost_focus() {
-                    self.settings.folder = p;
+            ui.label("Папка для портативных программ");
+            if let Some(p) = path_field(ui, &mut self.home)
+                && p != self.settings.home
+            {
+                self.settings.home = p.clone();
+                self.engine.shared.state().facts.home = p;
+                if !self.demo {
+                    self.engine.check();
                 }
-            } else {
-                ui.colored_label(RED, r"Нужен полный путь, например D:\Программы");
+            }
+            let t = "Сюда ставятся hlrn_ программы и Stuttometer, и здесь же ищутся уже скачанные. На другом диске они переживут переустановку Windows. Те, что уже стоят, останутся на месте.";
+            ui.add(egui::Label::new(RichText::new(t).size(13.0).color(DIM)).wrap());
+            ui.add_space(4.0);
+            ui.label("Папка для файлов из своих ссылок");
+            if let Some(p) = path_field(ui, &mut self.folder) {
+                self.settings.folder = p;
             }
         });
         card(ui, |ui| {
@@ -606,7 +688,7 @@ impl App {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Добавить в меню Пуск").on_hover_text("Скопирует программу в постоянную папку. Скачанный файл потом можно удалить").clicked() && !self.demo {
-                    self.message = Some(match engine::settle() {
+                    self.message = Some(match engine::settle(&self.settings.home) {
                         Ok(()) => ("Готово, hlrn_center есть в меню Пуск".into(), GREEN),
                         Err(e) => (e, RED),
                     });
@@ -626,7 +708,7 @@ impl App {
                 let s = self.engine.shared.state();
                 let have = |i: &&Item| if self.ticked.is_empty() { s.status.get(&i.key).is_some_and(|x| x.installed.is_some()) || i.group == Group::Own } else { self.ticked.contains(&i.key) };
                 let settings = if self.settings.carry && !self.demo { carry::collect() } else { vec![] };
-                Set { chosen: s.items.iter().filter(have).map(|i| i.key.clone()).collect(), own: s.own.clone(), held: self.settings.held.clone(), settings }
+                Set { chosen: s.items.iter().filter(have).map(|i| i.key.clone()).collect(), own: s.own.clone(), held: self.settings.held.clone(), settings, home: Some(self.settings.home.clone()).filter(|h| *h != default_home()) }
             };
             let (dir, name) = (file.parent().unwrap_or(file), file.file_name().unwrap_or_default().to_string_lossy());
             self.message = Some(match store::save(dir, &name, &set) {
@@ -648,6 +730,12 @@ impl App {
         };
         if !set.settings.is_empty() {
             self.engine.set_pending(set.settings);
+        }
+        // The disk with this folder may be missing on another computer.
+        if let Some(h) = set.home.filter(|h| h.ancestors().last().is_some_and(|d| d.exists())) {
+            self.home = h.display().to_string();
+            self.engine.shared.state().facts.home = h.clone();
+            self.settings.home = h;
         }
         self.settings.held.extend(set.held);
         self.engine.shared.state().facts.held = self.settings.held.clone();
@@ -753,7 +841,11 @@ impl App {
             let id = format!("{:?}", self.page);
             egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
                 self.notices(ui);
-                if self.page == Page::Settings { self.settings_page(ui) } else { self.programs(ui) }
+                match self.page {
+                    Page::Settings => self.settings_page(ui),
+                    Page::Here => self.here_page(ui),
+                    _ => self.programs(ui),
+                }
             });
         });
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.page == Page::Settings {
@@ -783,6 +875,39 @@ fn state_text(x: &Status, job: Option<&Job>) -> (String, Color32) {
         (None, Some(v)) => (format!("Нет · {}", show(v)), DIM),
         (None, None) => ("Нет".into(), DIM),
     }
+}
+
+/// A field for a folder. Returns it when the user has finished typing.
+fn path_field(ui: &mut egui::Ui, text: &mut String) -> Option<PathBuf> {
+    let r = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width()));
+    let p = PathBuf::from(text.trim());
+    if !p.is_absolute() {
+        ui.colored_label(RED, r"Нужен полный путь, например D:\Программы");
+        return None;
+    }
+    r.lost_focus().then_some(p)
+}
+
+fn here_row(ui: &mut egui::Ui, h: &Here, from: &str, button: &str) -> bool {
+    let mut clicked = false;
+    card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                clicked = ui.push_id((&h.name, &h.id), |ui| ui.button(button).clicked()).inner;
+                if !h.version.eq_ignore_ascii_case("unknown") {
+                    ui.label(RichText::new(h.version.chars().take(16).collect::<String>()).size(13.0).color(DIM));
+                }
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.add(egui::Label::new(bold(h.name.as_str(), 14.5)).truncate());
+                    if !from.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(from).size(12.5).color(DIM)).truncate());
+                    }
+                });
+            });
+        });
+    });
+    clicked
 }
 
 fn tick(ui: &mut egui::Ui, on: bool) {
@@ -884,7 +1009,7 @@ mod tests {
 
     #[test]
     fn everything_fits_the_window() {
-        for page in [Page::List(None), Page::List(Some(Group::Own)), Page::Work, Page::Settings] {
+        for page in [Page::List(None), Page::List(Some(Group::Own)), Page::Work, Page::Here, Page::Settings] {
             let (mut a, ctx) = app(page);
             a.message = Some(("Очень длинное сообщение об ошибке, которое никак не влезает в одну строку окна и переносится на вторую".into(), RED));
             a.engine.shared.state().trouble = Some("hlrn_disk: ошибка. ".repeat(12));
@@ -953,6 +1078,20 @@ mod tests {
         frame(&mut a, &ctx, vec![Event::PointerMoved(pos)]);
         click(&mut a, &ctx, "Убрать");
         assert_eq!(a.engine.shared.state().own.len(), 3);
+    }
+
+    #[test]
+    fn installed_programs_join_the_set() {
+        let (mut a, ctx) = app(Page::Here);
+        assert!(has(&mut a, &ctx, "Добавить все: 5") && !has(&mut a, &ctx, "Steam"));
+        click(&mut a, &ctx, "В набор");
+        assert_eq!(a.engine.shared.state().own.last().unwrap().link, "Audacity.Audacity");
+        click(&mut a, &ctx, "Добавить все: 4");
+        assert!(!has(&mut a, &ctx, "Git") && a.engine.shared.state().own.len() == 8);
+        // They are here already, so there is nothing to install, but one of them can be updated.
+        assert!(a.ticked.is_empty() && has(&mut a, &ctx, "Обновить всё: 5"));
+        click(&mut a, &ctx, "Указать ссылку");
+        assert!(a.page == Page::List(Some(Group::Own)) && a.own.name == "Драйвер принтера");
     }
 
     #[test]

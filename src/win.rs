@@ -11,12 +11,13 @@ use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::AppLocker::*;
 use windows::Win32::Security::SAFER_LEVEL_HANDLE;
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, GetFileVersionInfoSizeW, GetFileVersionInfoW, PIPE_ACCESS_INBOUND, ReadFile, VS_FIXEDFILEINFO, VerQueryValueW};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IPersistFile};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, STGM_READ};
+use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Pipes::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{CreateProcessAsUserW, GetExitCodeProcess, INFINITE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateProcessAsUserW, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, STARTUPINFOW, WaitForSingleObject};
 use windows::Win32::UI::Controls::Dialogs::*;
-use windows::Win32::UI::Shell::{IShellLinkW, IsUserAnAdmin, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW, ShellLink};
+use windows::Win32::UI::Shell::{FOLDERID_Desktop, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, IsUserAnAdmin, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW, SW_SHOWNORMAL};
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
 use winreg::RegKey;
@@ -435,6 +436,81 @@ pub fn make_shortcut(at: &Path, exe: &Path) -> Res<()> {
         }
         link.cast::<IPersistFile>().and_then(|f| f.Save(&HSTRING::from(at.as_os_str()), true)).map_err(err)
     }
+}
+
+/// Where the shortcuts of the Start menu, the desktop and the taskbar lead.
+pub fn shortcut_targets() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = [("APPDATA", r"Microsoft\Windows\Start Menu"), ("ProgramData", r"Microsoft\Windows\Start Menu"), ("APPDATA", r"Microsoft\Internet Explorer\Quick Launch\User Pinned"), ("PUBLIC", "Desktop")].iter().filter_map(|(v, d)| Some(env_dir(v).ok()?.join(d))).collect();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // The desktop may live in OneDrive.
+        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) {
+            dirs.extend(p.to_string().ok().map(PathBuf::from));
+            CoTaskMemFree(Some(p.0.cast()));
+        }
+    }
+    let mut out = vec![];
+    while let Some(d) = dirs.pop() {
+        for f in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = f.path();
+            if f.file_type().is_ok_and(|t| t.is_dir()) {
+                // Programs lie on the desktop itself, not deep in its folders.
+                if p.to_string_lossy().contains("Microsoft") {
+                    dirs.push(p);
+                }
+            } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+                out.extend(shortcut_target(&p));
+            }
+        }
+    }
+    out
+}
+
+fn shortcut_target(at: &Path) -> Option<PathBuf> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(at.as_os_str()), STGM_READ).ok()?;
+        let mut b = [0u16; 1024];
+        link.GetPath(&mut b, std::ptr::null_mut(), 0).ok()?;
+        let n = b.iter().position(|c| *c == 0)?;
+        (n > 0).then(|| PathBuf::from(String::from_utf16_lossy(&b[..n])))
+    }
+}
+
+/// Programs that are running now.
+pub fn running() -> Vec<PathBuf> {
+    let (mut ids, mut size) = (vec![0u32; 8192], 0);
+    unsafe {
+        if EnumProcesses(ids.as_mut_ptr(), (ids.len() * 4) as u32, &mut size).is_err() {
+            return vec![];
+        }
+        ids.truncate(size as usize / 4);
+        ids.into_iter()
+            .filter_map(|id| {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
+                let (mut b, mut n) = ([0u16; 1024], 1024);
+                let got = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n);
+                _ = CloseHandle(h);
+                got.ok()?;
+                Some(PathBuf::from(String::from_utf16_lossy(&b[..n as usize])))
+            })
+            .collect()
+    }
+}
+
+/// Command lines that start together with Windows.
+pub fn autostart() -> Vec<String> {
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .filter_map(|r| RegKey::predef(r).open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run").ok())
+        .flat_map(|k| k.enum_values().flatten().filter_map(|(n, _)| k.get_value::<String, _>(n).ok()).collect::<Vec<_>>())
+        .collect()
+}
+
+pub fn sha256(file: &Path) -> Option<String> {
+    let mut h = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(file).ok()?, &mut h).ok()?;
+    Some(format!("{:x}", h.finalize()))
 }
 
 /// "1.2.3.0" out of the file's properties.
